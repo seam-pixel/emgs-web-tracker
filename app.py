@@ -1,6 +1,6 @@
-"""EMGS Tracker Pro - Streamlit dashboard for Malaysian EMGS visa status."""
-import html, io, json, re, shutil, threading, time
-from datetime import datetime
+"""EMGS Tracker Pro - Multi-List SaaS Dashboard (Supabase + Google Sheets + Selenium)."""
+import html, io, json, os, re, shutil, threading, time
+from datetime import datetime, timezone
 
 import pandas as pd
 import plotly.express as px
@@ -13,6 +13,19 @@ from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
+
+# Optional cloud libraries (handled gracefully if not installed yet)
+try:
+    from supabase import create_client
+except ImportError:
+    create_client = None
+
+try:
+    import gspread
+    from google.oauth2.service_account import Credentials
+except ImportError:
+    gspread = None
+    Credentials = None
 
 URL = "https://visa.educationmalaysia.gov.my/emgs/application/searchForm/"
 BASIC = ["Student Name", "Passport No", "Nationality", "VISA EXP"]
@@ -28,7 +41,8 @@ ALIASES = {
 }
 NATIONS = {
     "BGD": "Bangladesh", "CHN": "China", "SYR": "Syria", "PAK": "Pakistan",
-    "IND": "India", "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia"
+    "IND": "India", "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia",
+    "KAZ": "Kazakhstan", "UZB": "Uzbekistan", "EGY": "Egypt"
 }
 COUNTRIES = [
     "Afghanistan", "Albania", "Algeria", "Andorra", "Angola", "Argentina", "Armenia", "Australia", "Austria", "Azerbaijan",
@@ -48,6 +62,44 @@ COUNTRIES = [
     "Venezuela", "Viet Nam", "Yemen", "Zambia", "Zimbabwe"
 ]
 FILLS = {"Green": "C6EFCE", "Yellow": "FFEB9C", "Red": "FFC7CE", "Pending": "DDEBF7"}
+
+
+# ---------- Secrets & Cloud Connections ----------
+def get_secret(key, default=""):
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+    return os.environ.get(key, default)
+
+
+@st.cache_resource
+def get_supabase():
+    url = str(get_secret("SUPABASE_URL")).strip()
+    key = str(get_secret("SUPABASE_KEY")).strip()
+    if create_client and url and key:
+        try:
+            return create_client(url, key)
+        except Exception:
+            return None
+    return None
+
+
+def get_gspread_client():
+    raw_json = get_secret("GCP_SERVICE_ACCOUNT_JSON")
+    if not gspread or not Credentials or not raw_json:
+        return None
+    try:
+        info = json.loads(raw_json) if isinstance(raw_json, str) else dict(raw_json)
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
+        creds = Credentials.from_service_account_info(info, scopes=scopes)
+        return gspread.authorize(creds)
+    except Exception:
+        return None
 
 
 # ---------- Data helpers ----------
@@ -178,6 +230,118 @@ def add_students(rows):
     return len(new), len(rows) - len(new)
 
 
+# ---------- Supabase DB Helpers ----------
+def db_list_watchlists():
+    sb = get_supabase()
+    if not sb:
+        return []
+    res = sb.table("watchlists").select("*").order("created_at", desc=True).execute()
+    return res.data or []
+
+
+def db_create_watchlist(name, source_type="supabase", sheet_url=None, sheet_tab=None, auto_track=True):
+    sb = get_supabase()
+    payload = {
+        "name": name.strip(),
+        "source_type": source_type,
+        "sheet_url": sheet_url,
+        "sheet_tab": sheet_tab,
+        "auto_track": auto_track,
+    }
+    res = sb.table("watchlists").insert(payload).execute()
+    return res.data[0] if res.data else None
+
+
+def db_toggle_autotrack(wl_id, state):
+    sb = get_supabase()
+    if sb:
+        sb.table("watchlists").update({"auto_track": bool(state)}).eq("id", wl_id).execute()
+
+
+def db_delete_watchlist(wl_id):
+    sb = get_supabase()
+    if sb:
+        sb.table("watchlists").delete().eq("id", wl_id).execute()
+
+
+def db_load_students(wl_id):
+    sb = get_supabase()
+    if not sb:
+        return pd.DataFrame(columns=COLS)
+    res = sb.table("students").select("*").eq("watchlist_id", wl_id).execute()
+    rows = res.data or []
+    if not rows:
+        return pd.DataFrame(columns=COLS)
+    mapped = [{
+        "Student Name": r.get("student_name", ""),
+        "Passport No": r.get("passport_no", ""),
+        "Nationality": r.get("nationality", ""),
+        "VISA EXP": r.get("visa_exp", ""),
+        "EMGS %": r.get("emgs_pct", ""),
+        "Status": r.get("status", ""),
+        "LAST UPDATE DATE": r.get("last_update_date", ""),
+        "Stuck Alert": r.get("stuck_alert", ""),
+        "Visa Alert": r.get("visa_alert", ""),
+        "Color": r.get("color", ""),
+        "Verify Link": URL,
+    } for r in rows]
+    return clean(pd.DataFrame(mapped))
+
+
+def db_upsert_students(wl_id, df):
+    sb = get_supabase()
+    if not sb or df.empty:
+        return 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    records = []
+    for _, r in clean(df).iterrows():
+        p = pkey(r["Passport No"])
+        if not p:
+            continue
+        records.append({
+            "watchlist_id": wl_id,
+            "student_name": text(r["Student Name"]),
+            "passport_no": p,
+            "nationality": text(r["Nationality"]),
+            "visa_exp": text(r["VISA EXP"]),
+            "emgs_pct": text(r["EMGS %"]),
+            "status": text(r["Status"]),
+            "last_update_date": text(r["LAST UPDATE DATE"]),
+            "color": text(r["Color"]),
+            "stuck_alert": text(r["Stuck Alert"]),
+            "visa_alert": text(r["Visa Alert"]),
+            "last_checked_at": now_iso,
+        })
+    if records:
+        sb.table("students").upsert(records, on_conflict="watchlist_id,passport_no").execute()
+    return len(records)
+
+
+def db_get_alerts():
+    sb = get_supabase()
+    if not sb:
+        return None
+    res = sb.table("alert_settings").select("*").eq("id", 1).execute()
+    return res.data[0] if res.data else None
+
+
+def db_save_alerts(emails, tg_chat_id, n_pct, n_color, n_stuck, n_visa):
+    sb = get_supabase()
+    if not sb:
+        return False
+    sb.table("alert_settings").upsert({
+        "id": 1,
+        "emails": emails,
+        "telegram_chat_id": tg_chat_id.strip(),
+        "notify_on_pct_change": bool(n_pct),
+        "notify_on_color_change": bool(n_color),
+        "notify_on_stuck_15d": bool(n_stuck),
+        "notify_on_visa_exp_30d": bool(n_visa),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).execute()
+    return True
+
+
 # ---------- Import ----------
 def norm_header(v):
     return re.sub(r"[^A-Z]", "", text(v).replace("%", "PERCENT").upper())
@@ -232,6 +396,17 @@ def fetch_google(link):
     if r.ok and "text/csv" in r.headers.get("content-type", ""):
         return read_tabs(r.content, "sheet.csv")
     raise ValueError("Access denied. Set sharing to 'Anyone with the link: Viewer'.")
+
+
+def write_google_sheet(link, tab_name, df):
+    gc = get_gspread_client()
+    if not gc:
+        raise ValueError("GCP_SERVICE_ACCOUNT_JSON secret is not configured.")
+    sh = gc.open_by_url(link)
+    ws = sh.worksheet(tab_name) if tab_name else sh.sheet1
+    export_df = clean(df).drop(columns=["Verify Link"], errors="ignore")
+    ws.clear()
+    ws.update([export_df.columns.tolist()] + export_df.fillna("").astype(str).values.tolist())
 
 
 # ---------- Browser ----------
@@ -423,10 +598,10 @@ def show_result(res):
                 f'<tr><th>Date</th><th>Status</th><th>Remark</th></tr>{body}</table>', unsafe_allow_html=True)
 
 
-# ---------- Page ----------
+# ---------- Page Config & Session ----------
 st.set_page_config(page_title="EMGS Tracker Pro", page_icon="🎓", layout="wide")
 st.markdown("""<style>
-.block-container{padding-top:3.5rem;max-width:1400px}
+.block-container{padding-top:2.5rem;max-width:1400px}
 [data-testid="stMetric"]{background:rgba(100,116,139,.09);border-top:4px solid #1d4ed8;border-radius:10px;padding:14px}
 .stButton button,.stDownloadButton button{border-radius:8px;font-weight:600}
 .hist-bar{background:#c80028;color:#fff;font-weight:700;padding:10px 14px;border-radius:6px 6px 0 0}
@@ -436,264 +611,348 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 for name, default in (("ver", 0), ("queue", []), ("total", 0), ("times", []), ("paused", False),
-                      ("notice", ""), ("tabs", None), ("single", None), ("emails", [])):
+                      ("notice", ""), ("tabs", None), ("single", None), ("emails", []), ("active_wl", None)):
     st.session_state.setdefault(name, default)
 if "df" not in st.session_state:
     st.session_state.df = clean(pd.DataFrame(columns=COLS))
 S = st.session_state
+sb_client = get_supabase()
 
-st.title("🎓 EMGS Visa Status Tracker")
-with st.expander("❓ How to use / কীভাবে ব্যবহার করবেন"):
-    st.markdown("""
-1. **Add students:** upload a file, paste a Google Sheet link, or paste rows. (ফাইল, গুগল শিট বা কপি-পেস্ট দিয়ে স্টুডেন্ট যোগ করুন)
-2. **Check:** press *Refresh / Check Pending*. (স্ট্যাটাস চেক করুন)
-3. **Alerts:** ড্যাশবোর্ডে **Stuck 15+/30+ দিন** ও **Visa Expiry (30 দিন)** অটোমেটিক হাইলাইট হবে।
-4. **Download:** পেজ বন্ধের আগে Excel/CSV ডাউনলোড করুন।""")
+# ---------- Sidebar Navigation ----------
+with st.sidebar:
+    st.title("🎓 EMGS SaaS Pro")
+    st.caption(f"Supabase: {'🟢 Connected' if sb_client else '⚪ Not configured'}")
+    st.caption(f"Google Write: {'🟢 Ready' if get_gspread_client() else '⚪ Read-only (link)'}")
+    st.divider()
+    nav = st.radio(
+        "Workspace Mode",
+        [
+            "📊 Temporary Workspace",
+            "☁️ Saved Watchlists (Supabase)",
+            "🔄 Google Sheet Two-Way Sync",
+            "🔔 Alerts & Subscribers",
+        ],
+    )
+    if S.active_wl:
+        st.info(f"Active Watchlist:\n**{S.active_wl['name']}**")
 
+
+# ---------- Shared Dashboard Component ----------
+def render_workspace_tabs(save_to_supabase_wl=None):
+    tab_dash, tab_edit, tab_single = st.tabs(["📊 Dashboard", "📝 Import / Edit Students", "🔍 Quick Single Check"])
+
+    with tab_edit:
+        st.subheader("Import from file or Google Sheet")
+        upload = st.file_uploader("Excel or CSV", type=["xlsx", "csv"])
+        link = st.text_input("Or Google Sheet link (Anyone with the link: Viewer)")
+        if st.button("📂 Read tabs"):
+            try:
+                if link.strip():
+                    S.tabs = fetch_google(link.strip())
+                elif upload:
+                    S.tabs = read_tabs(upload.getvalue(), upload.name)
+                else:
+                    st.warning("Choose a file or paste a link first.")
+            except Exception as e:
+                S.tabs = None
+                st.error(f"Could not read: {e}")
+        if S.tabs:
+            chosen = st.multiselect("Select Sheet / Tab", list(S.tabs), default=list(S.tabs)[:1])
+            if chosen:
+                raw = pd.concat([tidy(S.tabs[t]) for t in chosen], ignore_index=True)
+                options = ["(none)"] + list(raw.columns)
+                picks = {}
+                with st.expander("Column mapping", expanded=not set(["Student Name", "Passport No", "Nationality"]) <= set(raw.columns)):
+                    for target in ALIASES:
+                        picks[target] = st.selectbox(target, options, index=options.index(target) if target in options else 0)
+                replace = st.radio("Load mode", ["Replace current list", "Add to current list"], horizontal=True)
+                if st.button("✅ Load students", type="primary"):
+                    new = raw.drop(columns=[t for t in ALIASES if t in raw])
+                    for target, source in picks.items():
+                        if source != "(none)":
+                            new[target] = raw[source]
+                    new = clean(new)
+                    S.queue = []
+                    if replace.startswith("Replace"):
+                        set_data(new)
+                        S.notice = f"Loaded {len(new)} students."
+                    else:
+                        added, skipped = add_students(new.to_dict("records"))
+                        S.notice = f"Added {added}, skipped {skipped} duplicates."
+                    st.rerun()
+
+        st.subheader("Smart bulk paste")
+        pasted = st.text_area("Name, Passport, Nationality (optional 4th col: VISA EXP)", placeholder="SHU YE\tEP8288274\tCHINA\t31/12/2026")
+        a, b = st.columns(2)
+        if a.button("➕ Add pasted rows", use_container_width=True):
+            rows, bad = [], 0
+            for line in filter(str.strip, pasted.splitlines()):
+                parts = [p.strip() for p in line.split("\t" if "\t" in line else ",")]
+                if detect(parts[0]) == "Student Name":
+                    continue
+                if len(parts) >= 3 and all(parts[:3]):
+                    row_d = dict(zip(["Student Name", "Passport No", "Nationality"], parts[:3]))
+                    if len(parts) >= 4:
+                        row_d["VISA EXP"] = parts[3]
+                    rows.append(row_d)
+                else:
+                    bad += 1
+            added, skipped = add_students(rows)
+            S.notice = f"Added {added}. Duplicates skipped: {skipped}. Invalid lines: {bad}."
+            st.rerun()
+        if b.button("🗑️ Clear All", use_container_width=True):
+            set_data(pd.DataFrame(columns=COLS))
+            S.queue, S.notice = [], "All students cleared."
+            st.rerun()
+
+        st.subheader("Edit students")
+        view = S.df[BASIC].fillna("").astype(str)
+        edited = st.data_editor(view, num_rows="dynamic", use_container_width=True, hide_index=True, key=f"editor_{S.ver}")
+        a, b, c = st.columns(3)
+        save = a.button("💾 Save changes", use_container_width=True)
+        save_check = b.button("🚀 Save & Check EMGS", type="primary", use_container_width=True)
+        sync_db = c.button("☁️ Save to Supabase", disabled=not save_to_supabase_wl, use_container_width=True)
+        if save or save_check or sync_db:
+            old = {r["Passport No"]: r for r in S.df.to_dict("records") if r["Passport No"]}
+            records = []
+            for _, row in edited.fillna("").iterrows():
+                record = dict(old.get(pkey(row["Passport No"]), {}))
+                record.update(row.to_dict())
+                records.append(record)
+            set_data(pd.DataFrame(records, columns=list(S.df.columns)))
+            S.notice = "Changes saved."
+            if sync_db and save_to_supabase_wl:
+                cnt = db_upsert_students(save_to_supabase_wl["id"], S.df)
+                S.notice = f"Synced {cnt} students to '{save_to_supabase_wl['name']}'."
+            if save_check:
+                start_batch("pending")
+            st.rerun()
+
+    with tab_single:
+        with st.form("single_check_form"):
+            a, b = st.columns(2)
+            passport = a.text_input("Passport Number *")
+            country = b.selectbox("Nationality *", COUNTRIES, index=COUNTRIES.index("Bangladesh"))
+            go = st.form_submit_button("Check now", type="primary")
+        if go:
+            with st.spinner("Checking EMGS..."):
+                S.single = (check_emgs(passport, country), nation(country))
+        if S.single:
+            res, country_used = S.single
+            show_result(res)
+            if res["doc_no"] and st.button("💾 Save this student to current list"):
+                key = pkey(res["doc_no"])
+                add_students([{"Passport No": key, "Nationality": country_used, "Student Name": res["full_name"]}])
+                apply_result(key, res)
+                S.ver += 1
+                S.notice = f"Saved {key}."
+                st.rerun()
+
+    with tab_dash:
+        df = S.df.fillna("").astype(str)
+        numbers = df["EMGS %"].map(pct_num)
+        colors = df["Color"].fillna("").astype(str)
+        stuck_15_cnt = int(df["Stuck Alert"].fillna("").astype(str).str.contains("Stuck", na=False).sum())
+        visa_exp_cnt = int(df["Visa Alert"].fillna("").astype(str).str.contains("Expired|Exp in", na=False).sum())
+
+        stats = [
+            ("Total", len(df)),
+            ("100% Done", int((numbers == 100).sum())),
+            ("🟢 Green", int(colors.str.contains("Green", na=False).sum())),
+            ("🔴 Red", int(colors.str.contains("Red", na=False).sum())),
+            ("⚠️ Stuck 15+d", stuck_15_cnt),
+            ("⏳ Visa Exp <30d", visa_exp_cnt),
+        ]
+        for column, (label, value) in zip(st.columns(6), stats):
+            column.metric(label, value)
+
+        if df.empty:
+            st.info("No students yet. Open “Import / Edit Students” to add them.")
+        else:
+            a, b = st.columns(2)
+            order = ["No %", "1–69%", "70–99%", "100%", "Failed"]
+            counts = pd.Series([stage(p, c) for p, c in zip(df["EMGS %"], colors)]).value_counts().reindex(order, fill_value=0)
+            a.plotly_chart(px.bar(x=order, y=counts.values, title="Progress stages", labels={"x": "Stage", "y": "Students"}), use_container_width=True)
+            pie = colors.str.split().str[-1].value_counts().rename_axis("Color").reset_index(name="Students")
+            b.plotly_chart(px.pie(pie, names="Color", values="Students", hole=.6, color="Color", title="Status colors",
+                                  color_discrete_map={"Green": "#16a34a", "Yellow": "#eab308", "Red": "#dc2626", "Pending": "#60a5fa"}), use_container_width=True)
+
+            a, b, c, d = st.columns([2, 1.2, 1.2, 1.4])
+            search = a.text_input("🔍 Search name or passport").strip()
+            color_filter = b.selectbox("Color", ["All", "🟢 Green", "🟡 Yellow", "🔴 Red", "⚪ Pending"])
+            alert_filter = c.selectbox("Alerts", ["All", "Stuck 15+ days", "Stuck 30+ days", "Visa Exp <30d/Expired"])
+            pct_filter = d.selectbox("Percentage", ["All"] + order[:-1])
+
+            b1, b2 = st.columns(2)
+            b1.button("🔄 Refresh / Check Pending", on_click=start_batch, args=("pending",), disabled=bool(S.queue), use_container_width=True)
+            b2.button("♻️ Re-check Red/Failed", on_click=start_batch, args=("red",), disabled=bool(S.queue), use_container_width=True)
+
+            shown = df
+            if search:
+                shown = shown[shown["Student Name"].str.contains(search, case=False, regex=False, na=False)
+                              | shown["Passport No"].str.contains(search, case=False, regex=False, na=False)]
+            if color_filter != "All":
+                shown = shown[shown["Color"] == color_filter]
+            if alert_filter == "Stuck 15+ days":
+                shown = shown[shown["Stuck Alert"].str.contains("Stuck", na=False)]
+            elif alert_filter == "Stuck 30+ days":
+                shown = shown[shown["Stuck Alert"].str.contains("30\\+", na=False)]
+            elif alert_filter == "Visa Exp <30d/Expired":
+                shown = shown[shown["Visa Alert"].str.contains("Expired|Exp in", na=False)]
+            if pct_filter != "All":
+                shown = shown[shown["EMGS %"].map(stage) == pct_filter]
+
+            styled = shown.style.apply(lambda r: [
+                f"background-color:#{FILLS.get(str(r['Color']).split()[-1], 'FFFFFF')};color:#111827"] * len(r), axis=1)
+            st.dataframe(styled, use_container_width=True, hide_index=True,
+                         column_config={"Verify Link": st.column_config.LinkColumn(display_text="Verify on EMGS")})
+
+            stamp = datetime.now().strftime("%Y%m%d")
+            x1, x2 = st.columns(2)
+            x1.download_button("⬇️ Excel (color-coded)", to_excel(shown), f"emgs_{stamp}.xlsx", use_container_width=True)
+            safe = shown.apply(lambda col: col.astype(str).str.replace(r"^([=+\-@])", r"'\1", regex=True))
+            x2.download_button("⬇️ CSV", safe.to_csv(index=False).encode("utf-8-sig"), f"emgs_{stamp}.csv", "text/csv", use_container_width=True)
+
+
+# ---------- Progress Bar ----------
 if S.queue:
     done = S.total - len(S.queue)
     eta = f"{sum(S.times) / len(S.times) * len(S.queue):.0f} sec" if S.times else "calculating"
-    st.progress(done / S.total, text=f"{'Paused' if S.paused else 'Checking'} {S.queue[0] or '(no passport)'} "
-                f"| {done}/{S.total} done | ETA {eta}")
-    a, b, _ = st.columns([1, 1, 4])
-    a.button("▶️ Resume" if S.paused else "⏸️ Pause", on_click=lambda: S.update(paused=not S.paused))
-    b.button("⏹️ Stop", on_click=lambda: S.update(queue=[], notice="Batch stopped."))
+    st.progress(done / S.total, text=f"{'Paused' if S.paused else 'Checking'} {S.queue[0] or '(no passport)'} | {done}/{S.total} done | ETA {eta}")
+    pa, pb, _ = st.columns([1, 1, 4])
+    pa.button("▶️ Resume" if S.paused else "⏸️ Pause", on_click=lambda: S.update(paused=not S.paused))
+    pb.button("⏹️ Stop", on_click=lambda: S.update(queue=[], notice="Batch stopped."))
 elif S.notice:
     st.info(S.notice)
 
-tab_dash, tab_edit, tab_single, tab_alerts = st.tabs([
-    "📊 Dashboard", "📝 Import / Edit Students", "🔍 Quick Single Check", "🔔 Alerts & Email Settings"
-])
 
-with tab_edit:
-    st.subheader("Import from file or Google Sheet")
-    upload = st.file_uploader("Excel or CSV", type=["xlsx", "csv"])
-    link = st.text_input("Or Google Sheet link (Anyone with the link: Viewer)")
-    if st.button("📂 Read tabs"):
-        try:
-            if link.strip():
-                S.tabs = fetch_google(link.strip())
-            elif upload:
-                S.tabs = read_tabs(upload.getvalue(), upload.name)
-            else:
-                st.warning("Choose a file or paste a link first.")
-        except Exception as e:
-            S.tabs = None
-            st.error(f"Could not read: {e}")
-    if S.tabs:
-        chosen = st.multiselect("Select Sheet / Tab (pick several to merge)", list(S.tabs), default=list(S.tabs)[:1])
-        if chosen:
-            raw = pd.concat([tidy(S.tabs[t]) for t in chosen], ignore_index=True)
-            options = ["(none)"] + list(raw.columns)
-            picks = {}
-            with st.expander("Column mapping (change only if something is wrong)",
-                             expanded=not set(["Student Name", "Passport No", "Nationality"]) <= set(raw.columns)):
-                for target in ALIASES:
-                    picks[target] = st.selectbox(target, options,
-                                                 index=options.index(target) if target in options else 0)
-            replace = st.radio("Load mode", ["Replace current list", "Add to current list"], horizontal=True)
-            st.caption(f"{len(raw)} rows found")
-            if st.button("✅ Load students", type="primary"):
-                new = raw.drop(columns=[t for t in ALIASES if t in raw])
-                for target, source in picks.items():
-                    if source != "(none)":
-                        new[target] = raw[source]
-                new = clean(new)
-                S.queue = []
-                if replace.startswith("Replace"):
-                    set_data(new)
-                    S.notice = f"Loaded {len(new)} students."
-                else:
-                    added, skipped = add_students(new.to_dict("records"))
-                    S.notice = f"Added {added}, skipped {skipped} duplicates."
-                st.rerun()
+# ---------- Pages ----------
+if nav == "📊 Temporary Workspace":
+    st.title("🎓 EMGS Visa Status Tracker — Workspace")
+    render_workspace_tabs(save_to_supabase_wl=S.active_wl)
 
-    st.subheader("Smart bulk paste")
-    pasted = st.text_area("Name, Passport, Nationality (optional 4th col: VISA EXP)",
-                          placeholder="SHU YE\tEP8288274\tCHINA\t31/12/2026")
-    a, b = st.columns(2)
-    if a.button("➕ Add pasted rows", use_container_width=True):
-        rows, bad = [], 0
-        for line in filter(str.strip, pasted.splitlines()):
-            parts = [p.strip() for p in line.split("\t" if "\t" in line else ",")]
-            if detect(parts[0]) == "Student Name":
-                continue
-            if len(parts) >= 3 and all(parts[:3]):
-                row_d = dict(zip(["Student Name", "Passport No", "Nationality"], parts[:3]))
-                if len(parts) >= 4:
-                    row_d["VISA EXP"] = parts[3]
-                rows.append(row_d)
-            else:
-                bad += 1
-        added, skipped = add_students(rows)
-        S.notice = f"Added {added}. Duplicates skipped: {skipped}. Invalid lines: {bad}."
-        st.rerun()
-    if b.button("🗑️ Clear All", use_container_width=True):
-        set_data(pd.DataFrame(columns=COLS))
-        S.queue, S.notice = [], "All students cleared."
-        st.rerun()
-
-    st.subheader("Edit students")
-    p_series = S.df["Passport No"].fillna("").astype(str)
-    dup = p_series[p_series.duplicated() & (p_series != "")].unique()
-    if len(dup):
-        st.warning("Duplicate passports: " + ", ".join(dup))
-    query = st.text_input("Search inside sheet").strip()
-    view = S.df[BASIC].fillna("").astype(str)
-    if query:
-        view = view[view.apply(lambda c: c.astype(str).str.contains(query, case=False, regex=False, na=False)).any(axis=1)]
-    edited = st.data_editor(view, num_rows="dynamic", use_container_width=True, hide_index=True,
-                            key=f"editor_{S.ver}_{query}")
-    a, b = st.columns(2)
-    save = a.button("💾 Save changes", use_container_width=True)
-    save_check = b.button("🚀 Save & Check EMGS Now", type="primary", use_container_width=True)
-    if save or save_check:
-        old = {r["Passport No"]: r for r in S.df.to_dict("records") if r["Passport No"]}
-        records = {i: r for i, r in enumerate(S.df.to_dict("records")) if i not in view.index}
-        for n, (i, row) in enumerate(edited.fillna("").iterrows()):
-            record = dict(old.get(pkey(row["Passport No"]), {}))
-            record.update(row.to_dict())
-            records[i if i in view.index else len(S.df) + n] = record
-        set_data(pd.DataFrame([records[i] for i in sorted(records)], columns=list(S.df.columns)))
-        S.notice = "Changes saved."
-        if save_check:
-            start_batch("pending")
-        st.rerun()
-
-with tab_single:
-    with st.form("single_check_form"):
-        a, b = st.columns(2)
-        passport = a.text_input("Passport Number *")
-        country = b.selectbox("Nationality *", COUNTRIES, index=COUNTRIES.index("Bangladesh"))
-        go = st.form_submit_button("Check now", type="primary")
-    if go:
-        with st.spinner("Checking EMGS..."):
-            S.single = (check_emgs(passport, country), nation(country))
-    if S.single:
-        res, country_used = S.single
-        show_result(res)
-        if res["doc_no"] and st.button("💾 Save this student to main sheet"):
-            key = pkey(res["doc_no"])
-            add_students([{"Passport No": key, "Nationality": country_used,
-                           "Student Name": res["full_name"]}])
-            apply_result(key, res)
-            S.ver += 1
-            S.notice = f"Saved {key}."
-            st.rerun()
-
-with tab_dash:
-    df = S.df.fillna("").astype(str)
-    numbers = df["EMGS %"].map(pct_num)
-    colors = df["Color"].fillna("").astype(str)
-    stuck_series = df["Stuck Alert"].fillna("").astype(str)
-    visa_series = df["Visa Alert"].fillna("").astype(str)
-
-    stuck_15_cnt = int(stuck_series.str.contains("Stuck", na=False).sum())
-    visa_exp_cnt = int(visa_series.str.contains("Expired|Exp in", na=False).sum())
-
-    stats = [
-        ("Total", len(df)),
-        ("100% Done", int((numbers == 100).sum())),
-        ("🟢 Green", int(colors.str.contains("Green", na=False).sum())),
-        ("🔴 Red", int(colors.str.contains("Red", na=False).sum())),
-        ("⚠️ Stuck 15+d", stuck_15_cnt),
-        ("⏳ Visa Exp <30d", visa_exp_cnt),
-    ]
-    for column, (label, value) in zip(st.columns(6), stats):
-        column.metric(label, value)
-
-    if df.empty:
-        st.info("No students yet. Open “Import / Edit Students” to add them.")
+elif nav == "☁️ Saved Watchlists (Supabase)":
+    st.title("☁️ Saved Watchlists (Permanent Database)")
+    if not sb_client:
+        st.error("Supabase কানেক্ট করা নেই। Streamlit Secrets-এ `SUPABASE_URL` এবং `SUPABASE_KEY` যোগ করুন।")
     else:
-        a, b = st.columns(2)
-        order = ["No %", "1–69%", "70–99%", "100%", "Failed"]
-        counts = pd.Series([stage(p, c) for p, c in zip(df["EMGS %"], colors)]).value_counts().reindex(order, fill_value=0)
-        a.plotly_chart(px.bar(x=order, y=counts.values, title="Progress stages",
-                              labels={"x": "Stage", "y": "Students"}), use_container_width=True)
-        pie = colors.str.split().str[-1].value_counts().rename_axis("Color").reset_index(name="Students")
-        b.plotly_chart(px.pie(pie, names="Color", values="Students", hole=.6, color="Color", title="Status colors",
-                              color_discrete_map={"Green": "#16a34a", "Yellow": "#eab308",
-                                                  "Red": "#dc2626", "Pending": "#60a5fa"}), use_container_width=True)
+        with st.expander("➕ Create New Watchlist", expanded=True):
+            with st.form("create_wl_form"):
+                c1, c2, c3 = st.columns([2, 1, 1])
+                wl_name = c1.text_input("List Name (e.g., Dec 2026 Intake)")
+                wl_src = c2.selectbox("Source", ["supabase", "google_sheet"])
+                wl_auto = c3.checkbox("Auto-Track Daily", value=True)
+                wl_url = st.text_input("Google Sheet URL (Optional, only for google_sheet source)")
+                wl_tab = st.text_input("Sheet Tab Name (Optional)")
+                if st.form_submit_button("Create Watchlist", type="primary") and wl_name.strip():
+                    db_create_watchlist(wl_name, wl_src, wl_url or None, wl_tab or None, wl_auto)
+                    st.success(f"Created watchlist: {wl_name}")
+                    st.rerun()
 
-        a, b, c, d = st.columns([2, 1.2, 1.2, 1.4])
-        search = a.text_input("🔍 Search name or passport").strip()
-        color_filter = b.selectbox("Color", ["All", "🟢 Green", "🟡 Yellow", "🔴 Red", "⚪ Pending"])
-        alert_filter = c.selectbox("Alerts", ["All", "Stuck 15+ days", "Stuck 30+ days", "Visa Exp <30d/Expired"])
-        pct_filter = d.selectbox("Percentage", ["All"] + order[:-1])
+        lists = db_list_watchlists()
+        if not lists:
+            st.info("এখনো কোনো Watchlist তৈরি করা হয়নি। উপরে একটি নাম দিয়ে তৈরি করুন।")
+        else:
+            st.subheader("Your Saved Lists")
+            for wl in lists:
+                col1, col2, col3, col4 = st.columns([3, 1.5, 1.2, 1])
+                col1.markdown(f"**{wl['name']}** (`{wl['source_type']}`)")
+                auto_val = col2.toggle("Auto-Track", value=bool(wl.get("auto_track", True)), key=f"at_{wl['id']}")
+                if auto_val != bool(wl.get("auto_track", True)):
+                    db_toggle_autotrack(wl["id"], auto_val)
+                    st.rerun()
+                if col3.button("📂 Load List", key=f"ld_{wl['id']}", use_container_width=True):
+                    S.active_wl = wl
+                    set_data(db_load_students(wl["id"]))
+                    S.notice = f"Loaded '{wl['name']}' from Supabase."
+                    st.rerun()
+                if col4.button("🗑️ Delete", key=f"del_{wl['id']}"):
+                    db_delete_watchlist(wl["id"])
+                    if S.active_wl and S.active_wl["id"] == wl["id"]:
+                        S.active_wl = None
+                    st.rerun()
 
-        b1, b2 = st.columns(2)
-        b1.button("🔄 Refresh / Check Pending", on_click=start_batch, args=("pending",),
-                  disabled=bool(S.queue), use_container_width=True)
-        b2.button("♻️ Re-check Red/Failed", on_click=start_batch, args=("red",),
-                  disabled=bool(S.queue), use_container_width=True)
+            if S.active_wl:
+                st.divider()
+                st.subheader(f"Managing: {S.active_wl['name']}")
+                render_workspace_tabs(save_to_supabase_wl=S.active_wl)
 
-        shown = df
-        if search:
-            shown = shown[shown["Student Name"].str.contains(search, case=False, regex=False, na=False)
-                          | shown["Passport No"].str.contains(search, case=False, regex=False, na=False)]
-        if color_filter != "All":
-            shown = shown[shown["Color"] == color_filter]
-        if alert_filter == "Stuck 15+ days":
-            shown = shown[shown["Stuck Alert"].str.contains("Stuck", na=False)]
-        elif alert_filter == "Stuck 30+ days":
-            shown = shown[shown["Stuck Alert"].str.contains("30\\+", na=False)]
-        elif alert_filter == "Visa Exp <30d/Expired":
-            shown = shown[shown["Visa Alert"].str.contains("Expired|Exp in", na=False)]
-        if pct_filter != "All":
-            shown = shown[shown["EMGS %"].map(stage) == pct_filter]
+elif nav == "🔄 Google Sheet Two-Way Sync":
+    st.title("🔄 Google Sheet Two-Way Sync")
+    st.caption("Service Account JSON সেটআপ থাকলে আপনার অফিসের Google Sheet থেকে সরাসরি ডেটা পড়া এবং EMGS আপডেট সেভ করা যাবে।")
+    sheet_url = st.text_input("Google Sheet URL")
+    tab_name = st.text_input("Tab Name (optional, blank = first tab)")
+    c1, c2 = st.columns(2)
+    if c1.button("📥 Pull Data from Google Sheet", use_container_width=True):
+        try:
+            tabs = fetch_google(sheet_url.strip())
+            chosen = tab_name.strip() if tab_name.strip() in tabs else list(tabs)[0]
+            set_data(tidy(tabs[chosen]))
+            st.success(f"Loaded tab '{chosen}' ({len(S.df)} rows).")
+        except Exception as e:
+            st.error(f"Pull failed: {e}")
+    if c2.button("📤 Push Current Results Back to Sheet", type="primary", use_container_width=True):
+        try:
+            write_google_sheet(sheet_url.strip(), tab_name.strip(), S.df)
+            st.success("Successfully updated your Google Sheet!")
+        except Exception as e:
+            st.error(f"Push failed: {e}")
 
-        styled = shown.style.apply(lambda r: [
-            f"background-color:#{FILLS.get(str(r['Color']).split()[-1], 'FFFFFF')};color:#111827"] * len(r), axis=1)
-        st.dataframe(styled, use_container_width=True, hide_index=True,
-                     column_config={"Verify Link": st.column_config.LinkColumn(display_text="Verify on EMGS")})
-
-        scope = st.radio("Download", ["Filtered results", "Entire dataset"], horizontal=True)
-        data = shown if scope.startswith("Filtered") else df
-        stamp = datetime.now().strftime("%Y%m%d")
-        a, b = st.columns(2)
-        a.download_button("⬇️ Excel (color-coded)", to_excel(data), f"emgs_{stamp}.xlsx", use_container_width=True)
-        safe = data.apply(lambda c: c.astype(str).str.replace(r"^([=+\-@])", r"'\1", regex=True))
-        b.download_button("⬇️ CSV", safe.to_csv(index=False).encode("utf-8-sig"), f"emgs_{stamp}.csv",
-                          "text/csv", use_container_width=True)
-
-with tab_alerts:
-    st.subheader("📧 Office Email Notification List")
-    st.caption("যেসব ইমেইলে প্রতিদিন স্ট্যাটাস আপডেট ও সতর্কতা (Stuck / Visa Expiry) পাঠাতে চান সেগুলো এখানে Add / Remove করুন।")
+elif nav == "🔔 Alerts & Subscribers":
+    st.title("🔔 Alerts & Office Subscribers")
+    if sb_client:
+        settings = db_get_alerts() or {}
+        emails = list(settings.get("emails") or [])
+        tg_id = settings.get("telegram_chat_id") or ""
+        n_pct = settings.get("notify_on_pct_change", True)
+        n_color = settings.get("notify_on_color_change", True)
+        n_stuck = settings.get("notify_on_stuck_15d", True)
+        n_visa = settings.get("notify_on_visa_exp_30d", True)
+    else:
+        st.warning("Supabase কানেক্ট না থাকায় সেটিংস শুধু সাময়িকভাবে সেভ থাকবে।")
+        emails, tg_id, n_pct, n_color, n_stuck, n_visa = S.emails, "", True, True, True, True
 
     with st.form("add_email_form", clear_on_submit=True):
         c1, c2 = st.columns([3, 1])
-        new_email = c1.text_input("Add Office Email Address", placeholder="staff@office.com").strip().lower()
-        add_btn = c2.form_submit_button("➕ Add Email", use_container_width=True)
-    if add_btn:
-        if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", new_email):
-            if new_email not in S.emails:
-                S.emails.append(new_email)
-                st.success(f"Added: {new_email}")
+        new_em = c1.text_input("Add Office Email", placeholder="staff@office.com").strip().lower()
+        if c2.form_submit_button("➕ Add Email", use_container_width=True) and new_em:
+            if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", new_em):
+                if new_em not in emails:
+                    emails.append(new_em)
+                    if sb_client:
+                        db_save_alerts(emails, tg_id, n_pct, n_color, n_stuck, n_visa)
+                    else:
+                        S.emails = emails
+                    st.rerun()
             else:
-                st.warning("এই ইমেইলটি আগেই তালিকায় আছে।")
-        else:
-            st.error("সঠিক ইমেইল অ্যাড্রেস লিখুন।")
+                st.error("সঠিক ইমেইল অ্যাড্রেস লিখুন।")
 
-    if S.emails:
-        st.markdown("#### Current Subscribers:")
-        for idx, em in enumerate(S.emails):
-            ec1, ec2 = st.columns([4, 1])
-            ec1.markdown(f"- `{em}`")
-            if ec2.button("🗑️ Remove", key=f"rm_email_{idx}"):
-                S.emails.pop(idx)
-                st.rerun()
+    for i, em in enumerate(emails):
+        ec1, ec2 = st.columns([4, 1])
+        ec1.markdown(f"- `{em}`")
+        if ec2.button("🗑️ Remove", key=f"rm_{i}"):
+            emails.pop(i)
+            if sb_client:
+                db_save_alerts(emails, tg_id, n_pct, n_color, n_stuck, n_visa)
+            else:
+                S.emails = emails
+            st.rerun()
 
-        cfg_json = json.dumps({"notification_emails": S.emails}, indent=2)
-        st.download_button(
-            "⬇️ Download Email List (JSON for Automation)",
-            data=cfg_json,
-            file_name="emgs_emails.json",
-            mime="application/json"
-        )
-    else:
-        st.info("এখনো কোনো ইমেইল অ্যাড করা হয়নি।")
+    st.divider()
+    with st.form("trigger_rules_form"):
+        tg_in = st.text_input("Telegram Group Chat ID (Optional)", value=tg_id)
+        f1 = st.checkbox("Notify on EMGS % Change (e.g., 50% → 70%)", value=n_pct)
+        f2 = st.checkbox("Notify on Color Change (e.g., Green → Yellow/Red)", value=n_color)
+        f3 = st.checkbox("Notify on Stuck 15+/30+ Days", value=n_stuck)
+        f4 = st.checkbox("Notify on Visa Expiry <30 Days", value=n_visa)
+        if st.form_submit_button("💾 Save Alert Settings", type="primary"):
+            if sb_client:
+                db_save_alerts(emails, tg_in, f1, f2, f3, f4)
+                st.success("Alert settings saved permanently in Supabase!")
+            else:
+                st.warning("Connect Supabase to save permanently.")
 
-# Process one student per run, so Pause and Stop stay clickable between students.
+# ---------- Batch Execution Loop ----------
 if S.queue and not S.paused:
     key = S.queue[0]
     rows = S.df[S.df["Passport No"] == key]
@@ -704,4 +963,7 @@ if S.queue and not S.paused:
     S.queue = S.queue[1:]
     if not S.queue:
         S.notice = "Batch check finished."
+        if S.active_wl and sb_client:
+            db_upsert_students(S.active_wl["id"], S.df)
+            S.notice = f"Batch check finished & synced to Supabase ({S.active_wl['name']})!"
     st.rerun()
