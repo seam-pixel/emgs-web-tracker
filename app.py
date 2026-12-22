@@ -62,12 +62,17 @@ def pct_num(v):
 
 def determine_color(pct, status):
     p, s, n = text(pct).lower(), text(status).lower(), pct_num(pct)
+    # Red: Rejected / Expired / Error / Not Found
     if any(k in p for k in ("not found", "error", "missing")) or any(
-            k in s for k in ("not found", "rejected", "error", "check manually", "missing data", "no record", "not approved")):
+            k in s for k in ("not found", "rejected", "expired", "error", "check manually", "missing data", "no record", "not approved")):
         return "🔴 Red"
-    if any(k in s for k in ("approved", "issued", "completed", "ready")) or (n or 0) >= 70:
+    # Yellow: Pending additional documents / correction
+    if any(k in s for k in ("pending additional", "additional document", "correction", "query", "incomplete")):
+        return "🟡 Yellow"
+    # Green: Progressing accordingly / Approved / Ready / Completed
+    if any(k in s for k in ("in progress", "approved", "issued", "completed", "ready", "progressing")) or (n or 0) > 0:
         return "🟢 Green"
-    return "🟡 Yellow" if n else "⚪ Pending"
+    return "⚪ Pending"
 
 
 def stage(pct, color=""):
@@ -339,7 +344,7 @@ def to_excel(df):
 
 def show_result(res):
     n = pct_num(res["pct"]) or 0
-    ring = "#c80028" if "Red" in res["color"] else "#15803d" if n >= 70 else "#d97706"
+    ring = "#c80028" if "Red" in res["color"] else "#d97706" if "Yellow" in res["color"] else "#15803d"
     left, right = st.columns([1, 2])
     left.markdown(
         f'<div style="text-align:center"><b>Application Status</b><br><svg width="180" height="180" viewBox="0 0 180 180">'
