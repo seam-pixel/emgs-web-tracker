@@ -4,3 +4,6 @@ selenium>=4.20,<5
 openpyxl>=3.1,<4
 plotly>=5.20,<7
 requests>=2.31,<3
+supabase
+gspread
+google-auth
