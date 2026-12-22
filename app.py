@@ -1,7 +1,6 @@
 import streamlit as st
 import pandas as pd
 import re
-import time
 import shutil
 from datetime import datetime
 from selenium import webdriver
@@ -13,7 +12,7 @@ from selenium.webdriver.chrome.service import Service
 # পেজ কনফিগারেশন
 st.set_page_config(page_title="EMGS Tracker Pro", page_icon="🎓", layout="wide")
 
-# কাস্টম CSS (ওয়েবসাইট আরও কালারফুল ও সুন্দর করার জন্য)
+# কাস্টম CSS (EMGS হিস্ট্রি টেবিল ও ওয়েবসাইটের ডিজাইন)
 st.markdown("""
     <style>
     .emgs-history-header {
@@ -51,15 +50,16 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# --- হেল্পার ফাংশনসমূহ ---
-
-def get_driver():
+# --- ব্রাউজার ক্যাশ করা (যাতে প্রতিবার ব্রাউজার ওপেন হতে দেরি না হয়) ---
+@st.cache_resource
+def get_cached_driver():
     options = webdriver.ChromeOptions()
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
     options.add_argument("--window-size=1920,1080")
+    options.page_load_strategy = "eager"  # দ্রুত লোড হওয়ার জন্য
 
     chrome_path = shutil.which("chromium") or shutil.which("chromium-browser")
     driver_path = shutil.which("chromedriver")
@@ -74,7 +74,39 @@ def get_driver():
         return webdriver.Chrome(options=options)
 
 
+def get_driver():
+    """ক্যাশ করা ড্রাইভার কাজ না করলে নতুন করে তৈরি করবে"""
+    try:
+        driver = get_cached_driver()
+        _ = driver.current_url
+        return driver
+    except Exception:
+        st.cache_resource.clear()
+        return get_cached_driver()
+
+
+# --- হেল্পার ফাংশনসমূহ ---
+
+def normalize_pct(val):
+    """Excel-এর 1, 0.9, 0.7 ইত্যাদি মানকে 100%, 90%, 70% এ রূপান্তর"""
+    s = str(val).strip()
+    if not s or s.lower() in ["nan", "none", "nat"]:
+        return ""
+    if s.endswith("%"):
+        return s
+    try:
+        num = float(s)
+        if 0 < num <= 1:
+            return f"{int(round(num * 100))}%"
+        elif 1 < num <= 100:
+            return f"{int(round(num))}%"
+    except ValueError:
+        pass
+    return s
+
+
 def determine_color(pct_str, status_str):
+    """পার্সেন্টেজ ও স্ট্যাটাস অনুযায়ী Green / Yellow / Red নির্ধারণ"""
     pct_str = str(pct_str).strip()
     status_lower = str(status_str).lower()
 
@@ -84,7 +116,7 @@ def determine_color(pct_str, status_str):
     num_match = re.search(r"(\d{1,3})", pct_str)
     if num_match:
         val = int(num_match.group(1))
-        if val >= 70 or "approved" in status_lower or "issued" in status_lower:
+        if val >= 70 or "approved" in status_lower or "issued" in status_lower or "completed" in status_lower or "ready" in status_lower:
             return "🟢 Green"
         elif 1 <= val < 70:
             return "🟡 Yellow"
@@ -93,18 +125,17 @@ def determine_color(pct_str, status_str):
 
 
 def render_donut_chart(pct_str):
-    """একদম EMGS ওয়েবসাইটের মতো গোল প্রগ্রেস ডোনাট চার্ট"""
+    """EMGS স্টাইলের গোল প্রগ্রেস ডোনাট চার্ট"""
     num_match = re.search(r"(\d{1,3})", str(pct_str))
     val = int(num_match.group(1)) if num_match else 0
     val = max(0, min(100, val))
 
-    # পার্সেন্টেজ অনুযায়ী রিং-এর রঙ
     if val >= 70:
-        ring_color = "#00802b"  # গাঢ় সবুজ
+        ring_color = "#00802b"
     elif val > 0:
-        ring_color = "#e69900"  # উজ্জ্বল হলুদ/কমলা
+        ring_color = "#e69900"
     else:
-        ring_color = "#cc0000"  # লাল
+        ring_color = "#cc0000"
 
     radius = 65
     circumference = 2 * 3.14159 * radius
@@ -125,20 +156,26 @@ def render_donut_chart(pct_str):
     return svg
 
 
-def check_emgs_single(driver, wait, passport, nationality, return_history=False):
-    """স্টুডেন্টের EMGS স্ট্যাটাস এবং হিস্ট্রি টেবিল বের করার লজিক"""
+def check_emgs_single(driver, wait, passport, nationality):
+    """একজন স্টুডেন্টের EMGS স্ট্যাটাস, নাম, পাসপোর্ট, হিস্ট্রি ও সর্বশেষ তারিখ বের করা"""
     passport = str(passport).strip()
     nationality = str(nationality).strip()
 
     if nationality.upper() == "BGD":
         nationality = "Bangladesh"
 
-    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    empty_res = {
+        "pct": "Missing Data",
+        "status": "Check Passport/Nationality",
+        "color": "🔴 Red",
+        "last_update_date": "",
+        "full_name": "N/A",
+        "doc_no": passport,
+        "history": []
+    }
 
     if not passport or not nationality or passport.lower() == "nan" or nationality.lower() == "nan":
-        if return_history:
-            return "Missing Data", "Check Passport/Nationality", "🔴 Red", now_str, []
-        return "Missing Data", "Check Passport/Nationality", "🔴 Red", now_str
+        return empty_res
 
     try:
         driver.get("https://visa.educationmalaysia.gov.my/emgs/application/searchForm/")
@@ -151,9 +188,9 @@ def check_emgs_single(driver, wait, passport, nationality, return_history=False)
         try:
             nat_select.select_by_visible_text(nationality.title())
         except Exception:
-            if return_history:
-                return "Error", f"Invalid Nationality: {nationality}", "🔴 Red", now_str, []
-            return "Error", f"Invalid Nationality: {nationality}", "🔴 Red", now_str
+            empty_res["pct"] = "Error"
+            empty_res["status"] = f"Invalid Nationality: {nationality}"
+            return empty_res
 
         checkbox = driver.find_element(By.CSS_SELECTOR, "input[type='checkbox']")
         if not checkbox.is_selected():
@@ -165,19 +202,35 @@ def check_emgs_single(driver, wait, passport, nationality, return_history=False)
         )
         driver.execute_script("arguments[0].click();", submit_btn)
 
-        time.sleep(3)
+        # জোর করে sleep না দিয়ে রেজাল্ট পেজ আসা পর্যন্ত অপেক্ষা (খুব দ্রুত কাজ করবে)
+        wait.until(lambda d: "%" in d.find_element(By.TAG_NAME, "body").text or "no record" in d.find_element(By.TAG_NAME, "body").text.lower() or "not found" in d.find_element(By.TAG_NAME, "body").text.lower())
+
         page_text = driver.find_element(By.TAG_NAME, "body").text
 
+        # Full Name ও Travel Document Number বের করা
+        name_match = re.search(r"Full\s*Name\s*:\s*([^\n]+)", page_text, re.IGNORECASE)
+        full_name = name_match.group(1).strip() if name_match else "N/A"
+
+        doc_match = re.search(r"Travel\s*Document\s*Number\s*:\s*([^\n]+)", page_text, re.IGNORECASE)
+        doc_no = doc_match.group(1).strip() if doc_match else passport
+
+        # Application Progress History টেবিল থেকে ডেটা (innerText/textContent ব্যবহার করে)
         history_rows = []
-        if return_history:
-            try:
-                rows = driver.find_elements(By.XPATH, "//table//tbody/tr")
-                for r in rows:
-                    cols = [td.text.strip() for td in r.find_elements(By.TAG_NAME, "td")]
-                    if len(cols) >= 3:
-                        history_rows.append({"Date": cols[0], "Status": cols[1], "Remark": cols[2]})
-            except Exception:
-                pass
+        try:
+            rows = driver.find_elements(By.XPATH, "//table//tbody/tr")
+            for r in rows:
+                tds = r.find_elements(By.TAG_NAME, "td")
+                if len(tds) >= 3:
+                    d_txt = (tds[0].get_attribute("innerText") or tds[0].get_attribute("textContent") or "").strip()
+                    s_txt = (tds[1].get_attribute("innerText") or tds[1].get_attribute("textContent") or "").strip()
+                    r_txt = (tds[2].get_attribute("innerText") or tds[2].get_attribute("textContent") or "").strip()
+                    if d_txt or s_txt or r_txt:
+                        history_rows.append({"Date": d_txt, "Status": s_txt, "Remark": r_txt})
+        except Exception:
+            pass
+
+        # Date কলামের প্রথম (সর্বশেষ) তারিখ
+        last_update_date = history_rows[0]["Date"] if history_rows else ""
 
         if "%" in page_text:
             pct_match = re.search(r"(\d{1,3}%)", page_text)
@@ -189,28 +242,43 @@ def check_emgs_single(driver, wait, passport, nationality, return_history=False)
             elif history_rows:
                 status = history_rows[0]["Status"]
             else:
-                try:
-                    status = driver.find_element(By.XPATH, "//table//tbody/tr[1]/td[2]").text.strip()
-                except Exception:
-                    status = "Check Manually"
+                status = "Check Manually"
 
             color = determine_color(pct, status)
-            if return_history:
-                return pct, status, color, now_str, history_rows
-            return pct, status, color, now_str
+            return {
+                "pct": pct,
+                "status": status,
+                "color": color,
+                "last_update_date": last_update_date,
+                "full_name": full_name,
+                "doc_no": doc_no,
+                "history": history_rows
+            }
         else:
-            if return_history:
-                return "Not Found", "No record found", "🔴 Red", now_str, []
-            return "Not Found", "No record found", "🔴 Red", now_str
+            return {
+                "pct": "Not Found",
+                "status": "No record found",
+                "color": "🔴 Red",
+                "last_update_date": "",
+                "full_name": "N/A",
+                "doc_no": passport,
+                "history": []
+            }
 
     except Exception as e:
-        if return_history:
-            return "Error", str(e)[:60], "🔴 Red", now_str, []
-        return "Error", str(e)[:60], "🔴 Red", now_str
+        return {
+            "pct": "Error",
+            "status": str(e)[:60],
+            "color": "🔴 Red",
+            "last_update_date": "",
+            "full_name": "N/A",
+            "doc_no": passport,
+            "history": []
+        }
 
 
 def style_row(row):
-    """শিটকে ফ্যাকাশে না রেখে উজ্জ্বল ও কালারফুল করার ফাংশন"""
+    """শিটকে উজ্জ্বল ও কালারফুল করা"""
     color = str(row.get("Color", ""))
     if "Green" in color:
         return ["background-color: #a8e6cf; color: #0b5345; font-weight: 600;"] * len(row)
@@ -230,8 +298,8 @@ if "df" not in st.session_state:
             "Nationality": "BGD",
             "EMGS %": "",
             "Status": "",
+            "LAST UPDATE DATE": "",
             "Color": "⚪ Pending",
-            "Last Checked": "",
             "Verify Link": "https://visa.educationmalaysia.gov.my/emgs/application/searchForm/"
         }
     ])
@@ -262,16 +330,23 @@ if uploaded_file is not None:
                 rename_map[col] = "EMGS %"
             elif "STATUS" in c_up:
                 rename_map[col] = "Status"
+            elif "UPDATE" in c_up and "DATE" in c_up:
+                rename_map[col] = "LAST UPDATE DATE"
 
         new_df = new_df.rename(columns=rename_map)
         new_df = new_df.loc[:, ~new_df.columns.str.contains('^Unnamed')]
 
-        for col in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "Color", "Last Checked"]:
+        for col in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"]:
             if col not in new_df.columns:
-                new_df[col] = "" if col != "Color" else "⚪ Pending"
+                new_df[col] = ""
+
+        # পার্সেন্টেজ (1 -> 100%, 0.9 -> 90%, 0.7 -> 70%) ও কালার অটোমেটিক ঠিক করা
+        new_df["EMGS %"] = new_df["EMGS %"].apply(normalize_pct)
+        new_df["Color"] = new_df.apply(lambda r: determine_color(r["EMGS %"], r["Status"]), axis=1)
         new_df["Verify Link"] = "https://visa.educationmalaysia.gov.my/emgs/application/searchForm/"
+
         st.session_state.df = new_df
-        st.sidebar.success("File loaded successfully!")
+        st.sidebar.success("File loaded & colors applied!")
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("🔍 Filter & Search")
@@ -296,7 +371,7 @@ def run_batch_check(mode="pending"):
         color = str(row.get("Color", "")).strip()
 
         if mode == "pending":
-            if "100" in pct and status and status != "Check Manually":
+            if "100%" in pct and status and status != "Check Manually":
                 continue
             indices_to_check.append(idx)
         elif mode == "red":
@@ -320,16 +395,16 @@ def run_batch_check(mode="pending"):
             nationality = df.at[idx, "Nationality"]
             status_text.info(f"Checking ({i+1}/{total}): {passport} ({nationality})...")
 
-            pct, status, color, now_str = check_emgs_single(driver, wait, passport, nationality, return_history=False)
-            df.at[idx, "EMGS %"] = pct
-            df.at[idx, "Status"] = status
-            df.at[idx, "Color"] = color
-            df.at[idx, "Last Checked"] = now_str
+            res = check_emgs_single(driver, wait, passport, nationality)
+            df.at[idx, "EMGS %"] = res["pct"]
+            df.at[idx, "Status"] = res["status"]
+            df.at[idx, "Color"] = res["color"]
+            if res["last_update_date"]:
+                df.at[idx, "LAST UPDATE DATE"] = res["last_update_date"]
 
             st.session_state.df = df
             progress_bar.progress((i + 1) / total)
 
-        driver.quit()
         status_text.success("All selected students checked successfully!")
     except Exception as e:
         status_text.error(f"Browser error: {e}")
@@ -408,18 +483,19 @@ with tab2:
         use_container_width=True
     )
     if st.button("💾 Save Sheet Changes"):
+        edited_df["EMGS %"] = edited_df["EMGS %"].apply(normalize_pct)
+        edited_df["Color"] = edited_df.apply(lambda r: determine_color(r["EMGS %"], r["Status"]), axis=1)
         edited_df["Verify Link"] = "https://visa.educationmalaysia.gov.my/emgs/application/searchForm/"
         st.session_state.df = edited_df
-        st.success("শিট সফলভাবে সেভ হয়েছে!")
+        st.success("শিট সফলভাবে সেভ হয়েছে এবং কালার আপডেট হয়েছে!")
 
-# ট্যাব ৩: ম্যানুয়াল সিঙ্গেল চেক (Donut Chart + Progress History সহ)
+# ট্যাব ৩: ম্যানুয়াল সিঙ্গেল চেক (Donut Chart + Full Name + Doc No + History Table)
 with tab3:
     st.subheader("🔍 Quick Single Student Check")
     with st.form("single_check_form"):
-        col1, col2, col3 = st.columns(3)
-        s_name = col1.text_input("Student Name (Optional)")
-        s_pass = col2.text_input("Passport Number *")
-        s_nat = col3.text_input("Nationality (e.g. Bangladesh or BGD) *", value="Bangladesh")
+        col1, col2 = st.columns(2)
+        s_pass = col1.text_input("Passport Number *")
+        s_nat = col2.text_input("Nationality (e.g. Bangladesh or BGD) *", value="Bangladesh")
         submit_single = st.form_submit_button("Check Now")
 
     if submit_single:
@@ -430,40 +506,25 @@ with tab3:
                 try:
                     driver = get_driver()
                     wait = WebDriverWait(driver, 15)
-                    pct, status, color, now_str, history_rows = check_emgs_single(
-                        driver, wait, s_pass, s_nat, return_history=True
-                    )
-                    driver.quit()
+                    res = check_emgs_single(driver, wait, s_pass, s_nat)
 
                     st.success(f"Result for **{s_pass}** ({s_nat}):")
 
-                    # বামে ডোনাট চার্ট, ডানে মূল তথ্য
+                    # বামে ডোনাট চার্ট, ডানে মূল তথ্য (Full Name ও Travel Document Number সহ)
                     left_col, right_col = st.columns([1, 2])
                     with left_col:
-                        st.markdown(render_donut_chart(pct), unsafe_allow_html=True)
+                        st.markdown(render_donut_chart(res["pct"]), unsafe_allow_html=True)
                     with right_col:
-                        st.markdown(f"### Current Status: `{status}`")
-                        st.markdown(f"**Color Tag:** {color}")
-                        st.markdown(f"**Last Checked:** {now_str}")
-                        if st.button("➕ Add this student to main sheet"):
-                            new_row = pd.DataFrame([{
-                                "Student Name": s_name or "N/A",
-                                "Passport No": s_pass,
-                                "Nationality": s_nat,
-                                "EMGS %": pct,
-                                "Status": status,
-                                "Color": color,
-                                "Last Checked": now_str,
-                                "Verify Link": "https://visa.educationmalaysia.gov.my/emgs/application/searchForm/"
-                            }])
-                            st.session_state.df = pd.concat([st.session_state.df, new_row], ignore_index=True)
-                            st.toast("মূল শিটে যোগ করা হয়েছে!")
+                        st.markdown(f"### Current Status: `{res['status']}`")
+                        st.markdown(f"**Color Tag:** {res['color']}")
+                        st.markdown(f"**Full Name:** `{res['full_name']}`")
+                        st.markdown(f"**Travel Document Number:** `{res['doc_no']}`")
 
                     # Application Progress History টেবিল
                     st.markdown('<div class="emgs-history-header">▼ Application Progress History</div>', unsafe_allow_html=True)
-                    if history_rows:
+                    if res["history"]:
                         table_html = '<table class="emgs-table"><thead><tr><th>Date</th><th>Status</th><th>Remark</th></tr></thead><tbody>'
-                        for row in history_rows:
+                        for row in res["history"]:
                             table_html += f'<tr><td><b>{row["Date"]}</b></td><td>{row["Status"]}</td><td>{row["Remark"]}</td></tr>'
                         table_html += '</tbody></table>'
                         st.markdown(table_html, unsafe_allow_html=True)
