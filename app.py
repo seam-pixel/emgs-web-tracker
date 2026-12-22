@@ -1,5 +1,5 @@
 """EMGS Tracker Pro - Streamlit dashboard for Malaysian EMGS visa status."""
-import html, io, re, shutil, threading, time
+import html, io, json, re, shutil, threading, time
 from datetime import datetime
 
 import pandas as pd
@@ -15,12 +15,13 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 URL = "https://visa.educationmalaysia.gov.my/emgs/application/searchForm/"
-BASIC = ["Student Name", "Passport No", "Nationality"]
-COLS = BASIC + ["EMGS %", "Status", "LAST UPDATE DATE", "Color", "Verify Link"]
+BASIC = ["Student Name", "Passport No", "Nationality", "VISA EXP"]
+COLS = BASIC + ["EMGS %", "Status", "LAST UPDATE DATE", "Stuck Alert", "Visa Alert", "Color", "Verify Link"]
 ALIASES = {
     "Student Name": ["NAME", "STUDENT", "STUDENTNAME", "FULLNAME", "APPLICANTNAME"],
     "Passport No": ["PASSPORT", "PASSPORTNO", "PASSPORTNUMBER", "DOCNO", "TRAVELDOCUMENTNUMBER"],
     "Nationality": ["NATIONALITY", "NATIONAL", "COUNTRY", "NAT"],
+    "VISA EXP": ["VISAEXP", "VISAEXPIRY", "EXPIRYDATE", "PASSPORTEXP", "EXPIRY"],
     "EMGS %": ["EMGS", "EMGSPERCENT", "PROGRESS", "PERCENTAGE"],
     "Status": ["STATUS", "EMGSSTATUS", "APPLICATIONSTATUS"],
     "LAST UPDATE DATE": ["LASTUPDATEDATE", "LASTUPDATE", "UPDATEDATE"],
@@ -70,7 +71,7 @@ def normalize_pct(v):
     except ValueError:
         return s
     if 0 <= n <= 1:
-        n *= 100  # Excel stores 90% as 0.9
+        n *= 100
     return f"{round(n)}%" if 0 <= n <= 100 else s
 
 
@@ -79,16 +80,51 @@ def pct_num(v):
     return min(int(m.group(1)), 100) if m else None
 
 
+def parse_date(v):
+    s = text(v)
+    if not s:
+        return None
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(s[:10], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def calc_stuck_alert(last_date_str, pct_str):
+    if pct_num(pct_str) == 100:
+        return "Completed"
+    dt = parse_date(last_date_str)
+    if not dt:
+        return ""
+    days = (datetime.now() - dt).days
+    if days >= 30:
+        return f"🚨 Stuck {days}d (30+)"
+    elif days >= 15:
+        return f"⚠️ Stuck {days}d (15+)"
+    return f"OK ({days}d)"
+
+
+def calc_visa_alert(exp_str):
+    dt = parse_date(exp_str)
+    if not dt:
+        return ""
+    days_left = (dt - datetime.now()).days
+    if days_left < 0:
+        return f"🚨 Expired ({abs(days_left)}d ago)"
+    elif days_left <= 30:
+        return f"⚠️ Exp in {days_left}d"
+    return f"OK ({days_left}d left)"
+
+
 def determine_color(pct, status):
     p, s, n = text(pct).lower(), text(status).lower(), pct_num(pct)
-    # Red: Rejected / Expired / Error / Not Found
     if any(k in p for k in ("not found", "error", "missing")) or any(
             k in s for k in ("not found", "rejected", "expired", "error", "check manually", "missing data", "no record", "not approved")):
         return "🔴 Red"
-    # Yellow: Pending additional documents / correction
     if any(k in s for k in ("pending additional", "additional document", "correction", "query", "incomplete")):
         return "🟡 Yellow"
-    # Green: Progressing accordingly / Approved / Ready / Completed
     if any(k in s for k in ("in progress", "approved", "issued", "completed", "ready", "progressing")) or (n or 0) > 0:
         return "🟢 Green"
     return "⚪ Pending"
@@ -115,6 +151,10 @@ def clean(df):
     df["EMGS %"] = df["EMGS %"].map(normalize_pct)
     df["LAST UPDATE DATE"] = df["LAST UPDATE DATE"].str.replace(
         r"^(\d{4})-(\d\d)-(\d\d).*", r"\3/\2/\1", regex=True)
+    df["VISA EXP"] = df["VISA EXP"].str.replace(
+        r"^(\d{4})-(\d\d)-(\d\d).*", r"\3/\2/\1", regex=True)
+    df["Stuck Alert"] = [calc_stuck_alert(d, p) for d, p in zip(df["LAST UPDATE DATE"], df["EMGS %"])]
+    df["Visa Alert"] = df["VISA EXP"].map(calc_visa_alert)
     df["Color"] = [determine_color(p, s) for p, s in zip(df["EMGS %"], df["Status"])]
     df["Verify Link"] = URL
     return df[COLS + [c for c in df if c not in COLS]].reset_index(drop=True)
@@ -122,11 +162,10 @@ def clean(df):
 
 def set_data(df):
     st.session_state.df = clean(df)
-    st.session_state.ver += 1  # resets the editor
+    st.session_state.ver += 1
 
 
 def add_students(rows):
-    """Append new students, skipping passports that already exist."""
     seen, new = set(st.session_state.df["Passport No"]) - {""}, []
     for r in rows:
         k = pkey(r.get("Passport No"))
@@ -150,13 +189,12 @@ def detect(name):
         if n in names:
             return target
     for part, target in (("PASSPORT", "Passport No"), ("NATIONALITY", "Nationality"),
-                         ("EMGS", "EMGS %"), ("STUDENTNAME", "Student Name")):
+                         ("VISAEXP", "VISA EXP"), ("EMGS", "EMGS %"), ("STUDENTNAME", "Student Name")):
         if part in n:
             return target
 
 
 def tidy(raw):
-    """Find the header row (title rows are allowed) and rename known columns."""
     if raw.empty:
         return raw
     head = max(range(min(10, len(raw))), key=lambda i: sum(bool(detect(v)) for v in raw.iloc[i]))
@@ -199,7 +237,7 @@ def fetch_google(link):
 # ---------- Browser ----------
 @st.cache_resource
 def browser_lock():
-    return threading.Lock()  # one shared browser, one check at a time
+    return threading.Lock()
 
 
 @st.cache_resource
@@ -311,11 +349,13 @@ def apply_result(key, res):
     df = st.session_state.df
     for i in df.index[df["Passport No"] == key]:
         if res["ok"] or pct_num(df.at[i, "EMGS %"]) is None:
-            df.at[i, "EMGS %"] = res["pct"]  # keep old % if this check failed
+            df.at[i, "EMGS %"] = res["pct"]
         df.at[i, "Status"] = res["status"]
         df.at[i, "Color"] = determine_color(df.at[i, "EMGS %"], res["status"])
         if res["last_update_date"]:
             df.at[i, "LAST UPDATE DATE"] = res["last_update_date"]
+        df.at[i, "Stuck Alert"] = calc_stuck_alert(df.at[i, "LAST UPDATE DATE"], df.at[i, "EMGS %"])
+        df.at[i, "Visa Alert"] = calc_visa_alert(df.at[i, "VISA EXP"])
         if res["full_name"] and not df.at[i, "Student Name"]:
             df.at[i, "Student Name"] = res["full_name"]
 
@@ -348,7 +388,7 @@ def to_excel(df):
     for n, row in enumerate(ws.iter_rows()):
         color = "" if n == 0 else str(df.iloc[n - 1]["Color"]).split()[-1]
         for cell in row:
-            cell.data_type = "s"  # never run text as a formula
+            cell.data_type = "s"
             cell.fill = PatternFill("solid", fgColor=FILLS.get(color, "1F3A5F"))
             if n == 0:
                 cell.font = Font(bold=True, color="FFFFFF")
@@ -396,7 +436,7 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 for name, default in (("ver", 0), ("queue", []), ("total", 0), ("times", []), ("paused", False),
-                      ("notice", ""), ("tabs", None), ("single", None)):
+                      ("notice", ""), ("tabs", None), ("single", None), ("emails", [])):
     st.session_state.setdefault(name, default)
 if "df" not in st.session_state:
     st.session_state.df = clean(pd.DataFrame(columns=COLS))
@@ -407,7 +447,8 @@ with st.expander("❓ How to use / কীভাবে ব্যবহার ক�
     st.markdown("""
 1. **Add students:** upload a file, paste a Google Sheet link, or paste rows. (ফাইল, গুগল শিট বা কপি-পেস্ট দিয়ে স্টুডেন্ট যোগ করুন)
 2. **Check:** press *Refresh / Check Pending*. (স্ট্যাটাস চেক করুন)
-3. **Download:** save the Excel or CSV before closing the page. (পেজ বন্ধের আগে ডাউনলোড করুন, ডেটা স্থায়ীভাবে সেভ হয় না)""")
+3. **Alerts:** ড্যাশবোর্ডে **Stuck 15+/30+ দিন** ও **Visa Expiry (30 দিন)** অটোমেটিক হাইলাইট হবে।
+4. **Download:** পেজ বন্ধের আগে Excel/CSV ডাউনলোড করুন।""")
 
 if S.queue:
     done = S.total - len(S.queue)
@@ -420,7 +461,9 @@ if S.queue:
 elif S.notice:
     st.info(S.notice)
 
-tab_dash, tab_edit, tab_single = st.tabs(["📊 Dashboard", "📝 Import / Edit Students", "🔍 Quick Single Check"])
+tab_dash, tab_edit, tab_single, tab_alerts = st.tabs([
+    "📊 Dashboard", "📝 Import / Edit Students", "🔍 Quick Single Check", "🔔 Alerts & Email Settings"
+])
 
 with tab_edit:
     st.subheader("Import from file or Google Sheet")
@@ -444,7 +487,7 @@ with tab_edit:
             options = ["(none)"] + list(raw.columns)
             picks = {}
             with st.expander("Column mapping (change only if something is wrong)",
-                             expanded=not set(BASIC) <= set(raw.columns)):
+                             expanded=not set(["Student Name", "Passport No", "Nationality"]) <= set(raw.columns)):
                 for target in ALIASES:
                     picks[target] = st.selectbox(target, options,
                                                  index=options.index(target) if target in options else 0)
@@ -466,17 +509,20 @@ with tab_edit:
                 st.rerun()
 
     st.subheader("Smart bulk paste")
-    pasted = st.text_area("Name, Passport, Nationality (copied from Excel, or comma separated)",
-                          placeholder="SHU YE\tEP8288274\tCHINA")
+    pasted = st.text_area("Name, Passport, Nationality (optional 4th col: VISA EXP)",
+                          placeholder="SHU YE\tEP8288274\tCHINA\t31/12/2026")
     a, b = st.columns(2)
     if a.button("➕ Add pasted rows", use_container_width=True):
         rows, bad = [], 0
         for line in filter(str.strip, pasted.splitlines()):
             parts = [p.strip() for p in line.split("\t" if "\t" in line else ",")]
             if detect(parts[0]) == "Student Name":
-                continue  # header line
-            if len(parts) == 3 and all(parts):
-                rows.append(dict(zip(BASIC, parts)))
+                continue
+            if len(parts) >= 3 and all(parts[:3]):
+                row_d = dict(zip(["Student Name", "Passport No", "Nationality"], parts[:3]))
+                if len(parts) >= 4:
+                    row_d["VISA EXP"] = parts[3]
+                rows.append(row_d)
             else:
                 bad += 1
         added, skipped = add_students(rows)
@@ -539,12 +585,20 @@ with tab_dash:
     df = S.df.fillna("").astype(str)
     numbers = df["EMGS %"].map(pct_num)
     colors = df["Color"].fillna("").astype(str)
-    average = numbers.dropna().mean()
-    stats = [("Total", len(df)), ("100% Complete", int((numbers == 100).sum())),
-             ("70–99% Ready", int(((numbers >= 70) & (numbers < 100)).sum())),
-             ("🟡 In Progress", int(colors.str.contains("Yellow", na=False).sum())),
-             ("🔴 Action Needed", int(colors.str.contains("Red", na=False).sum())),
-             ("Average", "0%" if pd.isna(average) else f"{average:.0f}%")]
+    stuck_series = df["Stuck Alert"].fillna("").astype(str)
+    visa_series = df["Visa Alert"].fillna("").astype(str)
+
+    stuck_15_cnt = int(stuck_series.str.contains("Stuck", na=False).sum())
+    visa_exp_cnt = int(visa_series.str.contains("Expired|Exp in", na=False).sum())
+
+    stats = [
+        ("Total", len(df)),
+        ("100% Done", int((numbers == 100).sum())),
+        ("🟢 Green", int(colors.str.contains("Green", na=False).sum())),
+        ("🔴 Red", int(colors.str.contains("Red", na=False).sum())),
+        ("⚠️ Stuck 15+d", stuck_15_cnt),
+        ("⏳ Visa Exp <30d", visa_exp_cnt),
+    ]
     for column, (label, value) in zip(st.columns(6), stats):
         column.metric(label, value)
 
@@ -561,22 +615,30 @@ with tab_dash:
                               color_discrete_map={"Green": "#16a34a", "Yellow": "#eab308",
                                                   "Red": "#dc2626", "Pending": "#60a5fa"}), use_container_width=True)
 
-        a, b, c = st.columns([2, 1, 1])
+        a, b, c, d = st.columns([2, 1.2, 1.2, 1.4])
         search = a.text_input("🔍 Search name or passport").strip()
         color_filter = b.selectbox("Color", ["All", "🟢 Green", "🟡 Yellow", "🔴 Red", "⚪ Pending"])
-        pct_filter = c.selectbox("Percentage", ["All"] + order[:-1])
-        a, b = st.columns(2)
-        a.button("🔄 Refresh / Check Pending", on_click=start_batch, args=("pending",),
-                 disabled=bool(S.queue), use_container_width=True)
-        b.button("♻️ Re-check Red/Failed", on_click=start_batch, args=("red",),
-                 disabled=bool(S.queue), use_container_width=True)
+        alert_filter = c.selectbox("Alerts", ["All", "Stuck 15+ days", "Stuck 30+ days", "Visa Exp <30d/Expired"])
+        pct_filter = d.selectbox("Percentage", ["All"] + order[:-1])
+
+        b1, b2 = st.columns(2)
+        b1.button("🔄 Refresh / Check Pending", on_click=start_batch, args=("pending",),
+                  disabled=bool(S.queue), use_container_width=True)
+        b2.button("♻️ Re-check Red/Failed", on_click=start_batch, args=("red",),
+                  disabled=bool(S.queue), use_container_width=True)
 
         shown = df
         if search:
-            shown = shown[shown["Student Name"].astype(str).str.contains(search, case=False, regex=False, na=False)
-                          | shown["Passport No"].astype(str).str.contains(search, case=False, regex=False, na=False)]
+            shown = shown[shown["Student Name"].str.contains(search, case=False, regex=False, na=False)
+                          | shown["Passport No"].str.contains(search, case=False, regex=False, na=False)]
         if color_filter != "All":
             shown = shown[shown["Color"] == color_filter]
+        if alert_filter == "Stuck 15+ days":
+            shown = shown[shown["Stuck Alert"].str.contains("Stuck", na=False)]
+        elif alert_filter == "Stuck 30+ days":
+            shown = shown[shown["Stuck Alert"].str.contains("30\\+", na=False)]
+        elif alert_filter == "Visa Exp <30d/Expired":
+            shown = shown[shown["Visa Alert"].str.contains("Expired|Exp in", na=False)]
         if pct_filter != "All":
             shown = shown[shown["EMGS %"].map(stage) == pct_filter]
 
@@ -593,6 +655,43 @@ with tab_dash:
         safe = data.apply(lambda c: c.astype(str).str.replace(r"^([=+\-@])", r"'\1", regex=True))
         b.download_button("⬇️ CSV", safe.to_csv(index=False).encode("utf-8-sig"), f"emgs_{stamp}.csv",
                           "text/csv", use_container_width=True)
+
+with tab_alerts:
+    st.subheader("📧 Office Email Notification List")
+    st.caption("যেসব ইমেইলে প্রতিদিন স্ট্যাটাস আপডেট ও সতর্কতা (Stuck / Visa Expiry) পাঠাতে চান সেগুলো এখানে Add / Remove করুন।")
+
+    with st.form("add_email_form", clear_on_submit=True):
+        c1, c2 = st.columns([3, 1])
+        new_email = c1.text_input("Add Office Email Address", placeholder="staff@office.com").strip().lower()
+        add_btn = c2.form_submit_button("➕ Add Email", use_container_width=True)
+    if add_btn:
+        if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", new_email):
+            if new_email not in S.emails:
+                S.emails.append(new_email)
+                st.success(f"Added: {new_email}")
+            else:
+                st.warning("এই ইমেইলটি আগেই তালিকায় আছে।")
+        else:
+            st.error("সঠিক ইমেইল অ্যাড্রেস লিখুন।")
+
+    if S.emails:
+        st.markdown("#### Current Subscribers:")
+        for idx, em in enumerate(S.emails):
+            ec1, ec2 = st.columns([4, 1])
+            ec1.markdown(f"- `{em}`")
+            if ec2.button("🗑️ Remove", key=f"rm_email_{idx}"):
+                S.emails.pop(idx)
+                st.rerun()
+
+        cfg_json = json.dumps({"notification_emails": S.emails}, indent=2)
+        st.download_button(
+            "⬇️ Download Email List (JSON for Automation)",
+            data=cfg_json,
+            file_name="emgs_emails.json",
+            mime="application/json"
+        )
+    else:
+        st.info("এখনো কোনো ইমেইল অ্যাড করা হয়নি।")
 
 # Process one student per run, so Pause and Stop stay clickable between students.
 if S.queue and not S.paused:
