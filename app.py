@@ -485,7 +485,7 @@ with tab_edit:
         st.rerun()
 
 with tab_single:
-    with st.form("single"):
+  with st.form("single_check_form"):
         a, b = st.columns(2)
         passport = a.text_input("Passport Number *")
         country = b.text_input("Nationality (e.g. Bangladesh or BGD) *", "Bangladesh")
