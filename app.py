@@ -72,7 +72,7 @@ def determine_color(pct, status):
 
 def stage(pct, color=""):
     n = pct_num(pct)
-    if "Red" in color:
+    if "Red" in str(color):
         return "Failed"
     if not n:
         return "No %"
@@ -298,10 +298,15 @@ def apply_result(key, res):
 
 def start_batch(mode):
     df = st.session_state.df
+    if df.empty:
+        st.session_state.update(queue=[], total=0, notice="Nothing to check.")
+        return
+    c_series = df["Color"].fillna("").astype(str)
+    s_series = df["Status"].fillna("").astype(str)
     if mode == "red":
-        mask = df["Color"].str.contains("Red")
+        mask = c_series.str.contains("Red", na=False)
     else:
-        done = (df["EMGS %"].map(pct_num) == 100) & ~df["Color"].str.contains("Red") & (df["Status"] != "")
+        done = (df["EMGS %"].map(pct_num) == 100) & ~c_series.str.contains("Red", na=False) & (s_series != "")
         mask = ~done
     queue = list(dict.fromkeys(df.loc[mask, "Passport No"]))
     st.session_state.update(queue=queue, total=len(queue), times=[], paused=False,
@@ -317,7 +322,7 @@ def to_excel(df):
     for values in df.astype(str).values.tolist():
         ws.append([re.sub(r"[\x00-\x08\x0b-\x1f]", "", v) for v in values])
     for n, row in enumerate(ws.iter_rows()):
-        color = "" if n == 0 else df.iloc[n - 1]["Color"].split()[-1]
+        color = "" if n == 0 else str(df.iloc[n - 1]["Color"]).split()[-1]
         for cell in row:
             cell.data_type = "s"  # never run text as a formula
             cell.fill = PatternFill("solid", fgColor=FILLS.get(color, "1F3A5F"))
@@ -459,13 +464,14 @@ with tab_edit:
         st.rerun()
 
     st.subheader("Edit students")
-    dup = S.df["Passport No"][S.df["Passport No"].duplicated() & (S.df["Passport No"] != "")].unique()
+    p_series = S.df["Passport No"].fillna("").astype(str)
+    dup = p_series[p_series.duplicated() & (p_series != "")].unique()
     if len(dup):
         st.warning("Duplicate passports: " + ", ".join(dup))
     query = st.text_input("Search inside sheet").strip()
-    view = S.df[BASIC]
+    view = S.df[BASIC].fillna("").astype(str)
     if query:
-        view = view[view.apply(lambda c: c.str.contains(query, case=False, regex=False)).any(axis=1)]
+        view = view[view.apply(lambda c: c.astype(str).str.contains(query, case=False, regex=False, na=False)).any(axis=1)]
     edited = st.data_editor(view, num_rows="dynamic", use_container_width=True, hide_index=True,
                             key=f"editor_{S.ver}_{query}")
     a, b = st.columns(2)
@@ -506,14 +512,14 @@ with tab_single:
             st.rerun()
 
 with tab_dash:
-    df = S.df
+    df = S.df.fillna("").astype(str)
     numbers = df["EMGS %"].map(pct_num)
-    colors = df["Color"]
+    colors = df["Color"].fillna("").astype(str)
     average = numbers.dropna().mean()
     stats = [("Total", len(df)), ("100% Complete", int((numbers == 100).sum())),
              ("70–99% Ready", int(((numbers >= 70) & (numbers < 100)).sum())),
-             ("🟡 In Progress", int(colors.str.contains("Yellow").sum())),
-             ("🔴 Action Needed", int(colors.str.contains("Red").sum())),
+             ("🟡 In Progress", int(colors.str.contains("Yellow", na=False).sum())),
+             ("🔴 Action Needed", int(colors.str.contains("Red", na=False).sum())),
              ("Average", "0%" if pd.isna(average) else f"{average:.0f}%")]
     for column, (label, value) in zip(st.columns(6), stats):
         column.metric(label, value)
@@ -543,15 +549,15 @@ with tab_dash:
 
         shown = df
         if search:
-            shown = shown[shown["Student Name"].str.contains(search, case=False, regex=False)
-                          | shown["Passport No"].str.contains(search, case=False, regex=False)]
+            shown = shown[shown["Student Name"].astype(str).str.contains(search, case=False, regex=False, na=False)
+                          | shown["Passport No"].astype(str).str.contains(search, case=False, regex=False, na=False)]
         if color_filter != "All":
             shown = shown[shown["Color"] == color_filter]
         if pct_filter != "All":
             shown = shown[shown["EMGS %"].map(stage) == pct_filter]
 
         styled = shown.style.apply(lambda r: [
-            f"background-color:#{FILLS[r['Color'].split()[-1]]};color:#111827"] * len(r), axis=1)
+            f"background-color:#{FILLS.get(str(r['Color']).split()[-1], 'FFFFFF')};color:#111827"] * len(r), axis=1)
         st.dataframe(styled, use_container_width=True, hide_index=True,
                      column_config={"Verify Link": st.column_config.LinkColumn(display_text="Verify on EMGS")})
 
@@ -560,7 +566,7 @@ with tab_dash:
         stamp = datetime.now().strftime("%Y%m%d")
         a, b = st.columns(2)
         a.download_button("⬇️ Excel (color-coded)", to_excel(data), f"emgs_{stamp}.xlsx", use_container_width=True)
-        safe = data.apply(lambda c: c.str.replace(r"^([=+\-@])", r"'\1", regex=True))
+        safe = data.apply(lambda c: c.astype(str).str.replace(r"^([=+\-@])", r"'\1", regex=True))
         b.download_button("⬇️ CSV", safe.to_csv(index=False).encode("utf-8-sig"), f"emgs_{stamp}.csv",
                           "text/csv", use_container_width=True)
 
