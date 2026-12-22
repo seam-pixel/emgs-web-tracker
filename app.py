@@ -25,8 +25,27 @@ ALIASES = {
     "Status": ["STATUS", "EMGSSTATUS", "APPLICATIONSTATUS"],
     "LAST UPDATE DATE": ["LASTUPDATEDATE", "LASTUPDATE", "UPDATEDATE"],
 }
-NATIONS = {"BGD": "Bangladesh", "CHN": "China", "SYR": "Syria", "PAK": "Pakistan",
-           "IND": "India", "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia"}
+NATIONS = {
+    "BGD": "Bangladesh", "CHN": "China", "SYR": "Syria", "PAK": "Pakistan",
+    "IND": "India", "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia"
+}
+COUNTRIES = [
+    "Afghanistan", "Albania", "Algeria", "Andorra", "Angola", "Argentina", "Armenia", "Australia", "Austria", "Azerbaijan",
+    "Bahamas", "Bahrain", "Bangladesh", "Belarus", "Belgium", "Bhutan", "Bolivia", "Bosnia and Herzegovina", "Botswana", "Brazil", "Brunei Darussalam", "Bulgaria",
+    "Cambodia", "Cameroon", "Canada", "Chad", "Chile", "China", "Colombia", "Congo", "Croatia", "Cuba", "Cyprus", "Czech Republic",
+    "Denmark", "Djibouti", "Egypt", "Eritrea", "Estonia", "Ethiopia", "Fiji", "Finland", "France",
+    "Gambia", "Georgia", "Germany", "Ghana", "Greece", "Guinea", "Hong Kong", "Hungary",
+    "Iceland", "India", "Indonesia", "Iran, Islamic Republic of", "Iraq", "Ireland", "Italy", "Ivory Coast",
+    "Japan", "Jordan", "Kazakhstan", "Kenya", "Korea, Republic of", "Kuwait", "Kyrgyzstan",
+    "Laos", "Latvia", "Lebanon", "Lesotho", "Liberia", "Libya", "Lithuania", "Luxembourg",
+    "Macao", "Madagascar", "Malawi", "Malaysia", "Maldives", "Mali", "Malta", "Mauritania", "Mauritius", "Mexico", "Mongolia", "Morocco", "Mozambique", "Myanmar",
+    "Namibia", "Nepal", "Netherlands", "New Zealand", "Niger", "Nigeria", "Norway", "Oman",
+    "Pakistan", "Palestine", "Panama", "Papua New Guinea", "Philippines", "Poland", "Portugal", "Qatar",
+    "Romania", "Russian Federation", "Rwanda", "Saudi Arabia", "Senegal", "Serbia", "Sierra Leone", "Singapore", "Slovakia", "Slovenia", "Somalia", "South Africa", "South Sudan", "Spain", "Sri Lanka", "Sudan", "Sweden", "Switzerland", "Syria",
+    "Taiwan", "Tajikistan", "Tanzania", "Thailand", "Tunisia", "Turkey", "Turkmenistan",
+    "Uganda", "Ukraine", "United Arab Emirates", "United Kingdom", "United States", "Uzbekistan",
+    "Venezuela", "Viet Nam", "Yemen", "Zambia", "Zimbabwe"
+]
 FILLS = {"Green": "C6EFCE", "Yellow": "FFEB9C", "Red": "FFC7CE", "Pending": "DDEBF7"}
 
 
@@ -499,7 +518,7 @@ with tab_single:
     with st.form("single_check_form"):
         a, b = st.columns(2)
         passport = a.text_input("Passport Number *")
-        country = b.text_input("Nationality (e.g. Bangladesh or BGD) *", "Bangladesh")
+        country = b.selectbox("Nationality *", COUNTRIES, index=COUNTRIES.index("Bangladesh"))
         go = st.form_submit_button("Check now", type="primary")
     if go:
         with st.spinner("Checking EMGS..."):
