@@ -1,10 +1,10 @@
 """EMGS Visa Tracker: Main entry point & navigation."""
 import pandas as pd
 import streamlit as st
-from page_admin import page_admin
 
 from core import COLS, clean, get_gspread_client, get_supabase, supabase_ok
 from page_about import page_about
+from page_admin import page_admin
 from page_auth import page_auth
 from page_home import page_home
 from page_quick import page_quick
@@ -12,17 +12,10 @@ from page_sheets import page_sheets
 from page_single import page_single
 from style import apply_styles, img_to_base64
 
+ADMIN_EMAILS = {"seam@geomatika.edu.my"}
+
 
 def main():
-    ADMIN_EMAILS = {"seam@geomatika.edu.my"}
-email_now = S.user.get("email", "").lower()
-    is_admin = email_now in ADMIN_EMAILS
-    if not is_admin:
-        try:
-            chk = get_supabase().table("admin_users").select("email").eq("email", email_now).execute()
-            is_admin = bool(chk.data)
-        except Exception:
-            pass
     st.set_page_config(page_title="INSO EMGS Tracker", page_icon="🎓", layout="wide")
     S = st.session_state
     for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", ""), ("rail", False)):
@@ -36,6 +29,16 @@ email_now = S.user.get("email", "").lower()
     if "user" not in S or not S.user:
         page_auth()
         return
+
+    # Dynamic Admin Check (from Supabase + Super Admin fallback)
+    email_now = S.user.get("email", "").lower()
+    is_admin = email_now in ADMIN_EMAILS
+    if not is_admin:
+        try:
+            chk = get_supabase().table("admin_users").select("email").eq("email", email_now).execute()
+            is_admin = bool(chk.data)
+        except Exception:
+            pass
 
     pages = [
         ("home", "🏠", "Home", page_home),
@@ -84,6 +87,7 @@ email_now = S.user.get("email", "").lower()
             admin_text = "👑" if S.rail else "👑  Admin Panel"
             st.button(admin_text, key="nav_admin", type="primary" if S.page_id == "admin" else "secondary",
                       width="stretch", help="Admin Panel", on_click=S.update, kwargs={"page_id": "admin"})
+
         about_text = "ℹ️" if S.rail else "ℹ️  About"
         st.button(about_text, key="nav_about", type="primary" if S.page_id == "about" else "secondary",
                   width="stretch", help="About", on_click=S.update, kwargs={"page_id": "about"})
@@ -109,8 +113,10 @@ email_now = S.user.get("email", "").lower()
     # Render active page
     page_map = {pid: fn for pid, _, _, fn in pages}
     page_map["about"] = page_about
+    if is_admin:
+        page_map["admin"] = page_admin
     page_map.get(S.page_id, page_home)()
 
 
-if is_admin:
-        page_map["admin"] = page_admin
+if __name__ == "__main__":
+    main()
