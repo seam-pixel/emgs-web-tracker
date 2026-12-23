@@ -1,6 +1,7 @@
 """EMGS Visa Tracker: Main entry point & navigation."""
 import pandas as pd
 import streamlit as st
+from page_admin import page_admin
 
 from core import COLS, clean, get_gspread_client, get_supabase, supabase_ok
 from page_about import page_about
@@ -13,6 +14,8 @@ from style import apply_styles, img_to_base64
 
 
 def main():
+    ADMIN_EMAILS = {"seam@geomatika.edu.my"}
+is_admin = S.user.get("email", "").lower() in ADMIN_EMAILS
     st.set_page_config(page_title="INSO EMGS Tracker", page_icon="🎓", layout="wide")
     S = st.session_state
     for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", ""), ("rail", False)):
@@ -70,6 +73,10 @@ def main():
             )
 
         st.divider()
+        if is_admin:
+            admin_text = "👑" if S.rail else "👑  Admin Panel"
+            st.button(admin_text, key="nav_admin", type="primary" if S.page_id == "admin" else "secondary",
+                      width="stretch", help="Admin Panel", on_click=S.update, kwargs={"page_id": "admin"})
         about_text = "ℹ️" if S.rail else "ℹ️  About"
         st.button(about_text, key="nav_about", type="primary" if S.page_id == "about" else "secondary",
                   width="stretch", help="About", on_click=S.update, kwargs={"page_id": "about"})
@@ -98,5 +105,5 @@ def main():
     page_map.get(S.page_id, page_home)()
 
 
-if __name__ == "__main__":
-    main()
+if is_admin:
+        page_map["admin"] = page_admin
