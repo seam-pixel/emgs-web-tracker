@@ -1,4 +1,4 @@
-"""Page 2: My Google Sheets (Pro Edition: Multi-Tab Picker + Side-by-Side Add/Manage + Auto-Push Toggle)."""
+"""Page 2: My Google Sheets (Pro Edition: Multi-Tab Picker + Unified Manage & Add + Auto-Push Toggle)."""
 import html
 import re
 import pandas as pd
@@ -207,7 +207,7 @@ def page_sheets():
     if S.get("picker") not in ids:
         S.picker = wanted if wanted in ids else ids[0]
 
-    col_sel, col_tab, col_info = st.columns([1.8, 1.4, 1.2])
+    col_sel, col_tab, col_info = st.columns([1.8, 1.4, 1.3])
     with col_sel:
         current = st.selectbox("Active Sheet", ids, format_func=lambda i: sheets[i]["name"], key="picker")
     st.query_params["sheet"] = current
@@ -235,7 +235,7 @@ def page_sheets():
 
     with col_info:
         st.markdown(
-            f'<div style="padding-top:26px;font-size:0.88rem;color:#475569;text-align:right;">'
+            f'<div style="padding-top:26px;font-size:0.84rem;color:#475569;text-align:right;white-space:nowrap;">'
             f'Tab: <strong>{html.escape(sheet.get("sheet_tab") or "first tab")}</strong> · '
             f'Synced: <strong>{when}</strong> · '
             f'<a href="{sheet["sheet_url"]}" target="_blank" style="color:#8B1515;font-weight:600;text-decoration:none;">Open Sheet ↗</a>'
@@ -252,68 +252,74 @@ def page_sheets():
         except Exception as e:
             fail("Could not load this sheet.", e)
 
-    # ---------- Side-by-Side: Manage Sheets & Add Students (Right at the Top!) ----------
-    c_mng, c_add = st.columns(2)
-    with c_mng:
-        with st.expander("⚙️ Manage Sheets (Add / Edit / Delete)"):
-            t_add, t_edit = st.tabs(["+ Add New Sheet", "Edit / Delete Current"])
-            with t_add:
-                sheet_form()
-            with t_edit:
-                sheet_form(sheet)
-                sure = st.checkbox("Remove this saved entry and its stored results. The Google Sheet stays intact.",
-                                   key=f"sure_{current}")
-                if st.button("Delete saved sheet", disabled=not sure):
-                    try:
-                        get_supabase().table("students").delete().eq("watchlist_id", sheet["id"]).execute()
-                        get_supabase().table("watchlists").delete().eq("id", sheet["id"]).execute()
-                        S.book = None
-                        S.pop("picker", None)
-                        st.query_params.clear()
-                        st.rerun()
-                    except Exception as e:
-                        fail("Could not delete this entry.", e)
+    # ---------- Unified & Clean: Manage Sheets + Add Students ----------
+    with st.expander("⚙️ Manage Sheets & Add Students (Upload / Paste / Edit)", expanded=False):
+        t_up, t_paste, t_add, t_edit = st.tabs([
+            "📁 Upload Excel / CSV",
+            "📋 Smart Paste",
+            "➕ Add New Sheet",
+            "⚙️ Edit / Delete Sheet",
+        ])
 
-    with c_add:
-        with st.expander("➕ Add Students (Excel / CSV or Smart Paste)", expanded=False):
+        with t_up:
             if not S.book:
                 st.info("Load a valid sheet first to add students.")
             else:
-                t_up, t_paste = st.tabs(["📁 Upload Excel / CSV", "📋 Smart Paste List"])
+                file = st.file_uploader("Upload Excel or CSV file", type=["xlsx", "csv"], key=f"up_{current}")
+                if file:
+                    try:
+                        mapped = upload_picker(file, f"up_{current}")
+                        if mapped is not None:
+                            _merge_into_sheet(S.book, S.book["df"], mapped)
+                    except Exception as e:
+                        fail("Could not read this file.", e)
 
-                with t_up:
-                    file = st.file_uploader("Upload Excel or CSV file", type=["xlsx", "csv"], key=f"up_{current}")
-                    if file:
-                        try:
-                            mapped = upload_picker(file, f"up_{current}")
-                            if mapped is not None:
-                                _merge_into_sheet(S.book, S.book["df"], mapped)
-                        except Exception as e:
-                            fail("Could not read this file.", e)
+        with t_paste:
+            if not S.book:
+                st.info("Load a valid sheet first to add students.")
+            else:
+                with st.form(f"sheet_paste_{current}", clear_on_submit=True):
+                    raw = st.text_area(
+                        "One student per line (Name, Passport, Visa Exp, Country in any order):",
+                        placeholder="ADEN MOHAMED ABDALAH\tP01763127\t30 Dec 2026\tSOMALIA",
+                        height=100,
+                    )
+                    if st.form_submit_button("Add pasted students to sheet", type="primary"):
+                        rows, bad = [], []
+                        for num, line in enumerate(raw.splitlines(), 1):
+                            if not line.strip():
+                                continue
+                            parsed = smart_parse_line(line)
+                            if parsed == "HEADER":
+                                continue
+                            if parsed:
+                                rows.append(parsed)
+                            else:
+                                bad.append(str(num))
+                        if rows:
+                            _merge_into_sheet(S.book, S.book["df"], pd.DataFrame(rows))
+                        if bad:
+                            st.error(f"Skipped incomplete lines: {', '.join(bad)}")
 
-                with t_paste:
-                    with st.form(f"sheet_paste_{current}", clear_on_submit=True):
-                        raw = st.text_area(
-                            "One student per line (Name, Passport, Visa Exp, Country in any order):",
-                            placeholder="ADEN MOHAMED ABDALAH\tP01763127\t30 Dec 2026\tSOMALIA",
-                            height=100,
-                        )
-                        if st.form_submit_button("Add pasted students to sheet", type="primary"):
-                            rows, bad = [], []
-                            for num, line in enumerate(raw.splitlines(), 1):
-                                if not line.strip():
-                                    continue
-                                parsed = smart_parse_line(line)
-                                if parsed == "HEADER":
-                                    continue
-                                if parsed:
-                                    rows.append(parsed)
-                                else:
-                                    bad.append(str(num))
-                            if rows:
-                                _merge_into_sheet(S.book, S.book["df"], pd.DataFrame(rows))
-                            if bad:
-                                st.error(f"Skipped incomplete lines: {', '.join(bad)}")
+        with t_add:
+            sheet_form()
+
+        with t_edit:
+            sheet_form(sheet)
+            sure = st.checkbox(
+                "Remove this saved entry and its stored results. The Google Sheet stays intact.",
+                key=f"sure_{current}",
+            )
+            if st.button("Delete saved sheet", disabled=not sure):
+                try:
+                    get_supabase().table("students").delete().eq("watchlist_id", sheet["id"]).execute()
+                    get_supabase().table("watchlists").delete().eq("id", sheet["id"]).execute()
+                    S.book = None
+                    S.pop("picker", None)
+                    st.query_params.clear()
+                    st.rerun()
+                except Exception as e:
+                    fail("Could not delete this entry.", e)
 
     if not S.book:
         return
