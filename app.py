@@ -1,5 +1,5 @@
 """EMGS Visa Tracker: Streamlit dashboard with Supabase, Google Sheets and Selenium."""
-import hashlib, html, io, json, os, re, shutil, threading
+import base64, hashlib, html, io, json, os, re, shutil, threading
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -885,6 +885,13 @@ def page_single():
     st.link_button("Verify on EMGS", URL)
 
 
+def img_to_base64(path):
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    return ""
+
+
 def main():
     st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
@@ -894,14 +901,32 @@ def main():
     if "quick" not in S:
         S.quick = clean(pd.DataFrame(columns=COLS))
 
+    logo_b64 = img_to_base64("emgs_logo.png")
     pages = [
         ("quick", "⚡", "Quick Check", page_quick),
         ("sheets", "📊", "My Google Sheets", page_sheets),
-        ("single", "🛂", "Single Passport Check", page_single),
+        ("single", "" if logo_b64 else "🛂", "Single Passport Check", page_single),
     ]
     S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "quick")
 
     side_w = "76px" if S.rail else "260px"
+    logo_css = ""
+    if logo_b64:
+        logo_css = f"""
+        .st-key-nav_single button::before {{
+            content: "";
+            display: inline-block;
+            width: 22px;
+            height: 22px;
+            background-image: url("data:image/png;base64,{logo_b64}");
+            background-size: contain;
+            background-repeat: no-repeat;
+            background-position: center;
+            margin-right: {"0px" if S.rail else "8px"};
+            vertical-align: middle;
+        }}
+        """
+
     st.markdown(
         f"""<style>
         section[data-testid="stSidebar"] {{
@@ -909,6 +934,7 @@ def main():
             min-width: {side_w} !important;
             max-width: {side_w} !important;
         }}
+        {logo_css}
         </style>""",
         unsafe_allow_html=True,
     )
@@ -920,7 +946,7 @@ def main():
 
         st.divider()
         for pid, icon, label, _ in pages:
-            btn_text = icon if S.rail else f"{icon}  {label}"
+            btn_text = icon if S.rail else (f"{icon}  {label}" if icon else label)
             btn_type = "primary" if S.page_id == pid else "secondary"
             if st.button(btn_text, key=f"nav_{pid}", type=btn_type, width="stretch", help=label):
                 S.page_id = pid
