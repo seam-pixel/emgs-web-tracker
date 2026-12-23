@@ -1,4 +1,5 @@
 """Login & Sign Up Page using Supabase Auth."""
+import time
 import streamlit as st
 from core import get_supabase
 from style import img_to_base64
@@ -64,6 +65,10 @@ def page_auth():
                                 "name": meta.get("full_name") or raw_id.split("@")[0],
                             }
                             st.session_state.book = None
+                            st.session_state.page_id = "home"
+                            st.session_state.last_active = time.time()
+                            st.query_params["sid"] = str(user.id)
+                            st.query_params["ts"] = str(int(time.time()))
                             st.rerun()
                         except Exception as e:
                             st.error(f"Login failed: {str(e)[:120]}")
@@ -90,6 +95,10 @@ def page_auth():
                                     "name": full_name,
                                 }
                                 st.session_state.book = None
+                                st.session_state.page_id = "home"
+                                st.session_state.last_active = time.time()
+                                st.query_params["sid"] = str(res.user.id)
+                                st.query_params["ts"] = str(int(time.time()))
                                 st.rerun()
                             else:
                                 st.success("Account created! Please check your email to confirm, then Login.")
