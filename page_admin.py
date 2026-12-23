@@ -1,4 +1,4 @@
-"""Admin-only Page: View users, create accounts & manage Admin roles."""
+"""Admin-only Page: View users, create accounts, manage Admin roles & delete users."""
 import pandas as pd
 import streamlit as st
 from core import get_supabase
@@ -16,7 +16,7 @@ def page_admin():
         ">
             <h1 style="margin:0;color:#0F172A;font-size:1.5rem !important;">👑 Admin Panel — Users &amp; Roles</h1>
             <p style="margin:4px 0 0 0;color:#64748B;font-size:0.9rem;">
-                Create new users, promote/demote Admins, and monitor saved Google Sheets
+                Create new users, promote/demote Admins, delete users, and monitor saved Google Sheets
             </p>
         </div>
         """,
@@ -31,7 +31,7 @@ def page_admin():
     t_list, t_create, t_role = st.tabs([
         "👥 All Users",
         "➕ Create New User",
-        "🛡️ Manage Admin Roles",
+        "🛡️ Manage / Delete Users",
     ])
 
     try:
@@ -48,6 +48,7 @@ def page_admin():
             df = pd.DataFrame(rows)
             df["created_at"] = pd.to_datetime(df["created_at"]).dt.tz_convert("Asia/Kuala_Lumpur").dt.strftime("%d %b %Y, %H:%M")
             df["role"] = df["is_admin"].apply(lambda x: "👑 Admin" if x else "👤 User")
+            df["display_id"] = df["email"].str.replace("@inso.local", "", regex=False)
 
             c1, c2, c3 = st.columns(3)
             c1.metric("👥 Total Users", len(df))
@@ -55,9 +56,9 @@ def page_admin():
             c3.metric("📊 Total Saved Sheets", int(df["sheet_count"].sum()))
 
             st.dataframe(
-                df[["full_name", "email", "role", "sheet_count", "created_at"]].rename(columns={
+                df[["full_name", "display_id", "role", "sheet_count", "created_at"]].rename(columns={
                     "full_name": "Full Name",
-                    "email": "Email",
+                    "display_id": "Username / Email",
                     "role": "Role",
                     "sheet_count": "Saved Sheets",
                     "created_at": "Joined (MYT)",
@@ -102,15 +103,19 @@ def page_admin():
                         st.error(f"Could not create user: {str(e)[:150]}")
 
     with t_role:
-        st.caption("Promote any existing user to Admin or remove Admin access.")
+        st.caption("Promote/demote Admins or permanently delete a user account.")
         if not rows:
             st.info("No users found.")
         else:
-            options = {r["email"]: f"{r['full_name']} ({r['email']}) — {'👑 Admin' if r['is_admin'] else '👤 User'}" for r in rows}
+            options = {
+                r["email"]: f"{r['full_name']} ({r['email'].replace('@inso.local', '')}) — {'👑 Admin' if r['is_admin'] else '👤 User'}"
+                for r in rows
+            }
             selected_email = st.selectbox("Select User", list(options.keys()), format_func=lambda e: options[e])
             is_currently_admin = next((r["is_admin"] for r in rows if r["email"] == selected_email), False)
+            is_super = selected_email.lower() == SUPER_ADMIN.lower()
 
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns(3)
             with c1:
                 if st.button("👑 Make Admin", type="primary", disabled=is_currently_admin, width="stretch"):
                     try:
@@ -121,7 +126,6 @@ def page_admin():
                         st.error(f"Failed: {e}")
 
             with c2:
-                is_super = selected_email.lower() == SUPER_ADMIN.lower()
                 if st.button("Remove Admin", disabled=(not is_currently_admin or is_super), width="stretch"):
                     try:
                         sb.table("admin_users").delete().eq("email", selected_email.lower()).execute()
@@ -129,5 +133,15 @@ def page_admin():
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed: {e}")
-                if is_super:
-                    st.caption("Super Admin cannot be removed.")
+
+            with c3:
+                if st.button("🗑️ Delete User", disabled=is_super, width="stretch"):
+                    try:
+                        sb.rpc("delete_user_by_admin", {"target_email": selected_email}).execute()
+                        st.success(f"Deleted user: {selected_email.replace('@inso.local', '')}")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Delete failed: {e}")
+
+            if is_super:
+                st.caption("Super Admin cannot be removed or deleted.")
