@@ -320,6 +320,26 @@ def open_tab(link, tab):
         raise ValueError("Cannot open the sheet. Share it with the service account email as Editor.")
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def list_tabs(link):
+    """Fetch all worksheet tab names from a Google Sheet."""
+    gc = get_gspread_client()
+    if gc:
+        try:
+            book = gc.open_by_url(link)
+            return [w.title for w in book.worksheets()]
+        except Exception:
+            pass
+    # Fallback for public/view-only links
+    m = re.search(r"/spreadsheets/d/(?!e/)([\w-]+)", link)
+    if not m:
+        return []
+    r = requests.get(f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=xlsx", timeout=30)
+    if r.ok and r.content.startswith(b"PK"):
+        return list(read_file(r.content, "sheet.xlsx").keys())
+    return []
+
+
 def fetch_public(link, tab):
     m = re.search(r"/spreadsheets/d/(?!e/)([\w-]+)", link)
     if not m:
