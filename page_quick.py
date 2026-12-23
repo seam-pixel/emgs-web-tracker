@@ -114,7 +114,7 @@ def page_quick():
             try:
                 tabs = read_file(file.getvalue(), file.name)
                 tab = st.selectbox("Tab", list(tabs))
-                raw_df = tabs[tab]
+                raw_df = pd.DataFrame(tabs[tab])
 
                 header_row = st.number_input("Header row number (1 = first row)", min_value=1, max_value=min(20, len(raw_df)), value=1) - 1
                 df_preview = raw_df.iloc[header_row + 1:].copy()
