@@ -1,4 +1,4 @@
-"""Page 1: Quick Check (Smart auto-detect paste & file upload)."""
+"""Page 1: Quick Check (Smart auto-detect paste & file upload with Column Mapper)."""
 import re
 import pandas as pd
 import streamlit as st
@@ -40,7 +40,6 @@ def _find_nationality(token):
 
 def smart_parse_line(line):
     """Automatically detects Name, Passport, Nationality, and Visa Expiry in ANY order."""
-    # Split by tab, comma, or 2+ spaces
     if "\t" in line:
         parts = [p.strip() for p in line.split("\t") if p.strip()]
     elif "," in line:
@@ -51,7 +50,6 @@ def smart_parse_line(line):
     if len(parts) < 3:
         return None
 
-    # Skip header rows
     if detect(parts[0]) == "Student Name" and ("passport" in line.lower() or "nationality" in line.lower()):
         return "HEADER"
 
@@ -60,26 +58,20 @@ def smart_parse_line(line):
 
     for p in parts:
         clean_p = p.strip()
-        # 1. Check Nationality
         nat = _find_nationality(clean_p)
         if not nationality and nat:
             nationality = nat
             continue
-        # 2. Check Visa Expiry Date
         if not visa_exp and _DATE_RE.match(clean_p):
-            # Remove trailing "(5)" or "(1)" if present
             visa_exp = re.sub(r"\s*\([^)]*\)$", "", clean_p).strip()
             continue
-        # 3. Check Passport No
         no_space = clean_p.replace(" ", "")
         digit_count = sum(ch.isdigit() for ch in no_space)
         if not passport and _PASSPORT_RE.match(no_space) and digit_count >= 4:
             passport = no_space.upper()
             continue
-        # 4. Keep leftover (likely Student Name or Program)
         leftovers.append(clean_p)
 
-    # Pick Student Name from leftovers (skip program names if multiple leftovers)
     for item in leftovers:
         up = item.upper()
         if any(h in up for h in _PROGRAM_HINTS) and len(leftovers) > 1:
@@ -115,16 +107,41 @@ def page_quick():
     st.caption("Smart paste supported: paste columns in ANY order (Name, Passport, Visa Exp, Program, Nationality).")
     st.subheader("1. Add students")
     up, paste = st.tabs(["Upload file", "Paste list"])
+
     with up:
-        file = st.file_uploader("Excel or CSV with Name, Passport No and Nationality columns", type=["xlsx", "csv"])
+        file = st.file_uploader("Excel or CSV file", type=["xlsx", "csv"])
         if file:
             try:
                 tabs = read_file(file.getvalue(), file.name)
                 tab = st.selectbox("Tab", list(tabs))
-                if st.button("Add students from file"):
-                    add_quick(parse_grid(tabs[tab])[0])
+                raw_df = tabs[tab]
+
+                header_row = st.number_input("Header row number (1 = first row)", min_value=1, max_value=min(20, len(raw_df)), value=1) - 1
+                df_preview = raw_df.iloc[header_row + 1:].copy()
+                df_preview.columns = [str(c).strip() if str(c).strip() else f"Col_{i}" for i, c in enumerate(raw_df.iloc[header_row])]
+                cols = ["(None)"] + list(df_preview.columns)
+
+                st.caption("Match your Excel columns below:")
+                m1, m2, m3, m4 = st.columns(4)
+                c_name = m1.selectbox("Student Name column", cols, index=0)
+                c_pass = m2.selectbox("Passport No column", cols, index=0)
+                c_nat = m3.selectbox("Nationality column", cols, index=0)
+                c_exp = m4.selectbox("Visa Expiry column (optional)", cols, index=0)
+
+                if st.button("Add students from file", type="primary"):
+                    if c_pass == "(None)":
+                        st.error("Please select the Passport No column.")
+                    else:
+                        mapped = pd.DataFrame({
+                            "Student Name": df_preview[c_name] if c_name != "(None)" else "",
+                            "Passport No": df_preview[c_pass],
+                            "Nationality": df_preview[c_nat] if c_nat != "(None)" else "",
+                            "VISA EXP": df_preview[c_exp] if c_exp != "(None)" else "",
+                        })
+                        add_quick(mapped)
             except Exception as e:
                 fail("Could not read this file.", e)
+
     with paste:
         with st.form("paste", clear_on_submit=False):
             raw = st.text_area(
@@ -151,9 +168,11 @@ def page_quick():
                         f"Skipped incomplete lines: {', '.join(bad)}. "
                         "Make sure each line includes a Passport No and a valid Nationality."
                     )
+
     if S.quick.empty:
         st.info("Upload a file or paste a list to begin.")
         return
+
     st.subheader("2. Run check")
     a, b = st.columns([4, 1])
     if b.button("Clear list", width="stretch"):
@@ -161,6 +180,7 @@ def page_quick():
         st.rerun()
     if a.button("Check EMGS Status", type="primary", width="stretch"):
         run_checks(S.quick)
+
     st.subheader("3. Review and export")
     show_kpis(S.quick)
     show_results(S.quick, "quick")
