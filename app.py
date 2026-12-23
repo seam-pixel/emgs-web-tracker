@@ -15,7 +15,14 @@ from style import apply_styles, img_to_base64
 
 def main():
     ADMIN_EMAILS = {"seam@geomatika.edu.my"}
-is_admin = S.user.get("email", "").lower() in ADMIN_EMAILS
+email_now = S.user.get("email", "").lower()
+    is_admin = email_now in ADMIN_EMAILS
+    if not is_admin:
+        try:
+            chk = get_supabase().table("admin_users").select("email").eq("email", email_now).execute()
+            is_admin = bool(chk.data)
+        except Exception:
+            pass
     st.set_page_config(page_title="INSO EMGS Tracker", page_icon="🎓", layout="wide")
     S = st.session_state
     for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", ""), ("rail", False)):
