@@ -64,51 +64,16 @@ h1{font-size:1.6rem!important;letter-spacing:-.02em} h2,h3{font-size:1.05rem!imp
 #MainMenu,footer,.stDeployButton{display:none}
 [data-testid="stHeader"]{background:transparent}
 .block-container{padding:2.2rem 2rem;max-width:1360px}
-[data-testid="stSidebar"]{background:#fff;border-right:1px solid #E2E8F0}
+[data-testid="stSidebar"]{background:#fff;border-right:1px solid #E2E8F0;transition:width 0.2s ease,min-width 0.2s ease}
 [data-testid="stMetric"],[data-testid="stForm"]{background:#fff;border:1px solid #E2E8F0;border-radius:12px;
  padding:14px 16px;box-shadow:0 1px 2px rgba(15,23,42,.05)}
 [data-testid="stMetricValue"]{font-size:1.7rem;font-weight:700}
 .stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:8px;font-weight:600}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px}
 
-/* Mini-rail sidebar when collapsed (keeps icons visible!) */
-[data-testid="stSidebar"][aria-expanded="false"] {
-    width: 64px !important;
-    min-width: 64px !important;
-    max-width: 64px !important;
-    transform: none !important;
-    margin-left: 0 !important;
-    overflow: hidden !important;
-    visibility: visible !important;
-}
-[data-testid="stSidebar"][aria-expanded="false"] h1,
-[data-testid="stSidebar"][aria-expanded="false"] hr,
-[data-testid="stSidebar"][aria-expanded="false"] .dot-label,
-[data-testid="stSidebar"][aria-expanded="false"] [data-testid="stRadio"] > label,
-[data-testid="stSidebar"][aria-expanded="false"] .stRadio label > div:first-child {
-    display: none !important;
-}
-[data-testid="stSidebar"][aria-expanded="false"] .stRadio label {
-    justify-content: center !important;
-    padding: 8px 0 !important;
-    width: 44px !important;
-    overflow: hidden !important;
-    white-space: nowrap !important;
-}
-[data-testid="stSidebar"][aria-expanded="false"] .stRadio label p {
-    font-size: 0 !important;
-    line-height: 1.4 !important;
-}
-[data-testid="stSidebar"][aria-expanded="false"] .stRadio label p::first-letter {
-    font-size: 1.35rem !important;
-}
-}
-[data-testid="stSidebar"][aria-expanded="false"] .stRadio label {
-    justify-content: center !important;
-    padding: 8px 0 !important;
-    font-size: 1.3rem !important;
-}
-[data-testid="stSidebar"][aria-expanded="false"] [data-testid="stRadio"] > label {
+/* Hide default Streamlit sidebar collapse buttons */
+[data-testid="stSidebarCollapseButton"],
+[data-testid="collapsedControl"] {
     display: none !important;
 }
 </style>"""
@@ -936,7 +901,6 @@ def main():
     ]
     S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "quick")
 
-    # Apply dynamic width: 72px when collapsed (icons only), 260px when open
     side_w = "76px" if S.rail else "260px"
     st.markdown(
         f"""<style>
@@ -950,7 +914,6 @@ def main():
     )
 
     with st.sidebar:
-        # Toggle button (<< to collapse, >> to expand)
         if st.button("»" if S.rail else "«  EMGS Tracker", width="stretch", key="toggle_rail"):
             S.rail = not S.rail
             st.rerun()
@@ -979,6 +942,9 @@ def main():
         (st.warning if "not updated" in S.flash else st.success)(S.flash)
         S.flash = ""
 
-    # Render active page
     active_fn = next(fn for pid, _, _, fn in pages if pid == S.page_id)
     active_fn()
+
+
+if __name__ == "__main__":
+    main()
