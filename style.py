@@ -57,6 +57,22 @@ h2, h3 { font-size: 1.05rem !important; }
     border-radius: 50%;
     margin-right: 8px;
 }
+
+/* Make Dataframe / Data Editor toolbar icons bigger & clearer */
+[data-testid="stElementToolbar"] {
+    padding: 4px 6px !important;
+    gap: 6px !important;
+}
+[data-testid="stElementToolbar"] button {
+    width: 36px !important;
+    height: 36px !important;
+    padding: 6px !important;
+    border-radius: 8px !important;
+}
+[data-testid="stElementToolbar"] button svg {
+    width: 22px !important;
+    height: 22px !important;
+}
 </style>"""
 
 
