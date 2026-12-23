@@ -1,4 +1,4 @@
-"""Page 1: Quick Check (Smart auto-detect first, manual fallback only if needed)."""
+"""Page 1: Quick Check (Smart auto-detect paste, auto-mapping file upload & selective check)."""
 import re
 import pandas as pd
 import streamlit as st
@@ -147,7 +147,6 @@ def page_quick():
                 header_row, df_preview, cols, idx_name, idx_pass, idx_nat, idx_exp, is_complete = _auto_detect_sheet(raw_df)
 
                 if is_complete:
-                    # Smart path: found all 3 required columns automatically!
                     c_name, c_pass, c_nat, c_exp = cols[idx_name], cols[idx_pass], cols[idx_nat], cols[idx_exp]
                     exp_txt = f" · Visa Exp = **{c_exp}**" if idx_exp else ""
                     st.success(
@@ -155,7 +154,6 @@ def page_quick():
                         f"Name = **{c_name}** · Passport = **{c_pass}** · Country = **{c_nat}**{exp_txt}"
                     )
                 else:
-                    # Fallback path: only show manual matcher if auto-detect couldn't find all 3
                     st.warning("Could not auto-detect Name, Passport, and Country. Please match your Excel columns below:")
                     manual_row = st.number_input(
                         "Header row number (1 = first row)",
@@ -225,13 +223,55 @@ def page_quick():
         st.info("Upload a file or paste a list to begin.")
         return
 
+    # ---------- 2. Smart Selective Run Check ----------
     st.subheader("2. Run check")
-    a, b = st.columns([4, 1])
-    if b.button("Clear list", width="stretch"):
-        S.quick = clean(pd.DataFrame(columns=COLS))
-        st.rerun()
-    if a.button("Check EMGS Status", type="primary", width="stretch"):
-        run_checks(S.quick)
+    total_rows = len(S.quick)
+    selected_idx = list(S.quick.index)
+
+    with st.container(border=True):
+        mode = st.radio(
+            "Select who to check:",
+            ["All students", "First N", "Last N", "Range (From – To)", "Specific students"],
+            horizontal=True,
+            key="quick_check_mode",
+        )
+
+        if mode == "First N":
+            n = st.number_input("How many from the top?", min_value=1, max_value=total_rows, value=min(5, total_rows))
+            selected_idx = list(S.quick.index[:int(n)])
+
+        elif mode == "Last N":
+            n = st.number_input("How many from the bottom?", min_value=1, max_value=total_rows, value=min(10, total_rows))
+            selected_idx = list(S.quick.index[-int(n):])
+
+        elif mode == "Range (From – To)":
+            r1, r2 = st.columns(2)
+            start = r1.number_input("From row #", min_value=1, max_value=total_rows, value=1)
+            end = r2.number_input("To row #", min_value=int(start), max_value=total_rows, value=min(int(start) + 3, total_rows))
+            selected_idx = list(S.quick.index[int(start) - 1 : int(end)])
+
+        elif mode == "Specific students":
+            options = {
+                i: f"#{i + 1} · {S.quick.loc[i, 'Student Name']} ({S.quick.loc[i, 'Passport No']})"
+                for i in S.quick.index
+            }
+            selected_idx = st.multiselect(
+                "Search & pick exact student(s) by name or passport:",
+                options=list(options.keys()),
+                format_func=lambda i: options[i],
+                placeholder="Type a name or passport number…",
+            )
+
+        btn_label = f"Check Selected ({len(selected_idx)} student{'s' if len(selected_idx) != 1 else ''})"
+        a, b = st.columns([4, 1])
+        if b.button("Clear list", width="stretch"):
+            S.quick = clean(pd.DataFrame(columns=COLS))
+            st.rerun()
+        if a.button(btn_label, type="primary", width="stretch", disabled=len(selected_idx) == 0):
+            subset = S.quick.loc[selected_idx].copy()
+            run_checks(subset)
+            S.quick.update(subset)
+            st.toast(f"Updated status for {len(selected_idx)} student(s)!")
 
     st.subheader("3. Review and export")
     show_kpis(S.quick)
