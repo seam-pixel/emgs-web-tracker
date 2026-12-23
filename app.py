@@ -201,6 +201,8 @@ def clean(df, keep_any=False):
     for c in COLS:
         if c not in df:
             df[c] = ""
+    if df.empty:
+        return df.reindex(columns=COLS, fill_value="").reset_index(drop=True)
     df = df.fillna("").astype(str)
     data = df.drop(columns=COMPUTED) if keep_any else df[["Student Name", "Passport No"]]
     df = df[[any(map(text, row)) for row in data.values]]
