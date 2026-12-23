@@ -1,4 +1,5 @@
 """EMGS Visa Tracker: Main entry point & navigation."""
+import time
 import pandas as pd
 import streamlit as st
 
@@ -13,6 +14,47 @@ from page_single import page_single
 from style import apply_styles, img_to_base64
 
 ADMIN_EMAILS = {"seam@geomatika.edu.my"}
+SESSION_TIMEOUT = 30 * 60  # 30 minutes in seconds
+
+
+def _restore_session(S):
+    """Restore user session on page refresh if within 30 min of last activity."""
+    if S.get("user"):
+        last = S.get("last_active", 0)
+        if last and (time.time() - last > SESSION_TIMEOUT):
+            S.user = None
+            st.query_params.pop("sid", None)
+            st.query_params.pop("ts", None)
+            return False
+        S.last_active = time.time()
+        st.query_params["ts"] = str(int(S.last_active))
+        return True
+
+    # Try restoring from URL query params after refresh
+    sid = st.query_params.get("sid")
+    ts = st.query_params.get("ts")
+    if sid and ts:
+        try:
+            if time.time() - int(ts) <= SESSION_TIMEOUT:
+                sb = get_supabase()
+                if sb:
+                    res = sb.rpc("get_all_users").execute()
+                    match = next((r for r in (res.data or []) if str(r["user_id"]) == str(sid)), None)
+                    if match:
+                        S.user = {
+                            "id": match["user_id"],
+                            "email": match["email"],
+                            "name": match["full_name"] or match["email"].split("@")[0],
+                        }
+                        S.last_active = time.time()
+                        st.query_params["ts"] = str(int(S.last_active))
+                        return True
+        except Exception:
+            pass
+    # Expired or invalid -> clean up
+    st.query_params.pop("sid", None)
+    st.query_params.pop("ts", None)
+    return False
 
 
 def main():
@@ -25,8 +67,8 @@ def main():
 
     has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
 
-    # Login check
-    if "user" not in S or not S.user:
+    # Login check with 30-min persistent session
+    if not _restore_session(S):
         page_auth()
         return
 
@@ -46,8 +88,8 @@ def main():
         ("sheets", "📊", "My Google Sheets", page_sheets),
         ("single", "" if has_logo else "🛂", "Single Passport Check", page_single),
     ]
-    # Open Home by default (unless a specific sheet URL param is present)
-    S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "home")
+    # Always open Home page by default
+    S.setdefault("page_id", "home")
 
     with st.sidebar:
         inso_b64 = img_to_base64("inso_logo.png")
@@ -102,6 +144,7 @@ def main():
             S.user = None
             S.book = None
             S.pop("picker", None)
+            S.pop("last_active", None)
             st.query_params.clear()
             st.rerun()
 
