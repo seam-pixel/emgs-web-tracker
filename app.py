@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from core import COLS, clean, get_gspread_client, get_supabase, supabase_ok
+from page_home import page_home
 from page_quick import page_quick
 from page_sheets import page_sheets
 from page_single import page_single
@@ -10,7 +11,7 @@ from style import apply_styles
 
 
 def main():
-    st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
+    st.set_page_config(page_title="INSO EMGS Tracker", page_icon="🎓", layout="wide")
     S = st.session_state
     for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", ""), ("rail", False)):
         S.setdefault(name, default)
@@ -20,14 +21,16 @@ def main():
     has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
 
     pages = [
+        ("home", "🏠", "Home", page_home),
         ("quick", "⚡", "Quick Check", page_quick),
         ("sheets", "📊", "My Google Sheets", page_sheets),
         ("single", "" if has_logo else "🛂", "Single Passport Check", page_single),
     ]
-    S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "quick")
+    # Open Home by default (unless a specific sheet URL param is present)
+    S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "home")
 
     with st.sidebar:
-        if st.button("»" if S.rail else "«  EMGS Tracker", width="stretch", key="toggle_rail"):
+        if st.button("»" if S.rail else "«  INSO EMGS", width="stretch", key="toggle_rail"):
             S.rail = not S.rail
             st.rerun()
 
