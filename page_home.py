@@ -6,9 +6,14 @@ from style import img_to_base64
 def page_home():
     ugm_b64 = img_to_base64("ugm_logo.png")
     inso_b64 = img_to_base64("inso_logo.png")
+    emgs_b64 = img_to_base64("emgs_logo.png")
 
     ugm_img = f'<img src="data:image/png;base64,{ugm_b64}" style="height:85px;object-fit:contain;" />' if ugm_b64 else ""
     inso_img = f'<img src="data:image/png;base64,{inso_b64}" style="height:125px;width:125px;border-radius:50%;object-fit:cover;box-shadow:0 4px 12px rgba(139,21,21,0.18);" />' if inso_b64 else ""
+    emgs_icon = (
+        f'<img src="data:image/png;base64,{emgs_b64}" style="height:26px;width:26px;object-fit:contain;vertical-align:middle;" />'
+        if emgs_b64 else "🛂"
+    )
 
     # Hero / Header Card
     st.html(
@@ -71,7 +76,11 @@ def page_home():
 
     with c3:
         with st.container(border=True):
-            st.markdown("### 🛂 Single Passport")
+            st.markdown(
+                f'<h3 style="display:flex;align-items:center;gap:8px;margin:0 0 0.5rem 0;font-size:1.05rem;">'
+                f'{emgs_icon} <span>Single Passport</span></h3>',
+                unsafe_allow_html=True,
+            )
             st.caption("Check one student's live EMGS percentage, donut chart & full application history.")
             if st.button("Check Single Passport →", key="home_single", width="stretch"):
                 st.session_state.page_id = "single"
