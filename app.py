@@ -754,7 +754,7 @@ def page_sheets():
 def page_single():
     S = st.session_state
     st.title("Single passport check")
-    with st.form("single"):
+    with st.form("single_form"):
         a, b = st.columns(2)
         passport = a.text_input("Passport number")
         country = b.selectbox("Nationality", COUNTRIES, index=COUNTRIES.index("Bangladesh"))
