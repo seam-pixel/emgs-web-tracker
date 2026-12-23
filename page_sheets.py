@@ -1,4 +1,4 @@
-"""Page 2: My Google Sheets (Pro Edition: 6 Smart Features + Direct Excel Upload + Auto-Push Toggle)."""
+"""Page 2: My Google Sheets (Pro Edition: 6 Smart Features + Direct Excel Upload + Auto-Push Toggle + Tab Picker)."""
 import html
 import re
 import pandas as pd
@@ -7,8 +7,8 @@ import streamlit as st
 from core import (
     BASIC, COLS, COMPUTED, COUNTRIES, NATIONS, RESULT, clean,
     db_list_sheets, db_mirror_students, db_save_sheet, detect, fail,
-    get_gspread_client, get_supabase, needs_check, pull_sheet,
-    push_sheet, run_checks, show_kpis, show_results, text, upload_picker,
+    get_gspread_client, get_supabase, list_tabs, needs_check, pull_sheet,
+    push_sheet, read_file, run_checks, show_kpis, show_results, text, upload_picker,
 )
 
 # ---------- Smart Paste & Auto-Detect Helpers ----------
@@ -181,7 +181,7 @@ def page_sheets():
         ">
             <h1 style="margin:0;color:#0F172A;font-size:1.5rem !important;">📊 My Google Sheets</h1>
             <p style="margin:4px 0 0 0;color:#64748B;font-size:0.9rem;">
-                Two-way sync · Smart Selective Check · Live Auto-Push Toggle · Excel Upload · Urgent Follow-Up
+                Two-way sync · Multi-Tab Picker · Smart Selective Check · Live Auto-Push Toggle · Excel Upload · Urgent Follow-Up
             </p>
         </div>
         """,
@@ -207,11 +207,28 @@ def page_sheets():
     if S.get("picker") not in ids:
         S.picker = wanted if wanted in ids else ids[0]
 
-    col_sel, col_info = st.columns([2, 1])
+    col_sel, col_tab, col_info = st.columns([1.8, 1.4, 1.2])
     with col_sel:
         current = st.selectbox("Active Sheet", ids, format_func=lambda i: sheets[i]["name"], key="picker")
     st.query_params["sheet"] = current
-    sheet = sheets[current]
+    sheet = dict(sheets[current])
+
+    available_tabs = list_tabs(sheet["sheet_url"])
+    saved_tab = sheet.get("sheet_tab") or (available_tabs[0] if available_tabs else "")
+
+    with col_tab:
+        if available_tabs:
+            tab_idx = available_tabs.index(saved_tab) if saved_tab in available_tabs else 0
+            chosen_tab = st.selectbox(
+                "Select Tab",
+                available_tabs,
+                index=tab_idx,
+                key=f"tab_picker_{current}",
+            )
+            sheet["sheet_tab"] = chosen_tab
+        else:
+            chosen_tab = sheet.get("sheet_tab") or ""
+            st.caption("Single tab / auto")
 
     synced = sheet.get("last_synced_at")
     when = pd.to_datetime(synced).tz_convert("Asia/Kuala_Lumpur").strftime("%d %b %Y, %H:%M") if synced else "Never"
@@ -249,7 +266,7 @@ def page_sheets():
     if not S.book or S.book["id"] != sheet["id"] or S.book["source"] != source:
         S.book = None
         try:
-            with st.spinner(f"Loading {sheet['name']}…"):
+            with st.spinner(f"Loading {sheet['name']} ({sheet.get('sheet_tab') or 'first tab'})…"):
                 load_sheet(sheet)
         except Exception as e:
             fail("Could not load this sheet.", e)
