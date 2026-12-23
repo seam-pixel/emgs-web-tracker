@@ -67,26 +67,36 @@ def page_admin():
             )
 
     with t_create:
-        st.caption("Create a new account directly from the website without using Supabase Dashboard.")
+        st.caption("Create a Demo User with just a Username & Password (no Gmail or verification needed).")
         with st.form("admin_create_user", clear_on_submit=True):
-            full_name = st.text_input("Full Name", placeholder="e.g. Nazmul Islam").strip()
-            email_new = st.text_input("Email", placeholder="name@example.com").strip().lower()
+            full_name = st.text_input("Full Name", placeholder="e.g. Demo User 1").strip()
+            user_input = st.text_input(
+                "Username (or Email)",
+                placeholder="e.g. demo1 (no @gmail.com needed)",
+            ).strip().lower()
             pass_new = st.text_input("Password (min 6 chars)", type="password")
             make_admin = st.checkbox("Make this user an Admin 👑")
 
             if st.form_submit_button("Create Account", type="primary"):
-                if not full_name or not email_new or len(pass_new) < 6:
-                    st.error("Fill in name, email, and a password of at least 6 characters.")
+                if not full_name or not user_input or len(pass_new) < 6:
+                    st.error("Fill in name, username/email, and a password of at least 6 characters.")
+                elif " " in user_input:
+                    st.error("Username cannot contain spaces. Use e.g. demo1 or john_doe.")
                 else:
+                    login_email = user_input if "@" in user_input else f"{user_input}@inso.local"
                     try:
                         sb.auth.sign_up({
-                            "email": email_new,
+                            "email": login_email,
                             "password": pass_new,
                             "options": {"data": {"full_name": full_name}},
                         })
                         if make_admin:
-                            sb.table("admin_users").upsert({"email": email_new}).execute()
-                        st.success(f"✅ Created {'Admin' if make_admin else 'User'}: **{full_name}** ({email_new})")
+                            sb.table("admin_users").upsert({"email": login_email}).execute()
+                        st.success(
+                            f"✅ Account Created!\n\n"
+                            f"**Login Username:** `{user_input}`\n\n"
+                            f"**Password:** `{pass_new}`"
+                        )
                         st.rerun()
                     except Exception as e:
                         st.error(f"Could not create user: {str(e)[:150]}")
