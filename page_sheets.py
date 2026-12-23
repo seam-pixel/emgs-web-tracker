@@ -166,24 +166,26 @@ def page_sheets():
     with tab_edit:
         st.caption("Click any cell to edit, add rows at the bottom, or select rows and press Delete. Push before switching sheets.")
         empty = [c for c in df if c.startswith("Unnamed") and not df[c].map(text).any()]
-        edited = st.data_editor(
-            df, num_rows="dynamic", width="stretch", hide_index=True, key=f"editor_{current}_{S.ver}",
-            column_order=[c for c in BASIC + RESULT if c not in empty],
-            disabled=COMPUTED,
-        )
+        table_slot = st.empty()
+        with table_slot.container():
+            edited = st.data_editor(
+                df, num_rows="dynamic", width="stretch", hide_index=True, key=f"editor_{current}_{S.ver}",
+                column_order=[c for c in BASIC + RESULT if c not in empty],
+                disabled=COMPUTED,
+            )
 
     with tab_export:
         current_df = clean(edited, keep_any=True)
         show_results(current_df, f"sheet_{current}")
 
-    # Handle Actions
+    # Handle Actions (updates the SAME table live!)
     if check_pending or check_all or push:
         book["df"] = df = clean(edited, keep_any=True)
         S.ver += 1
-        if check_pending and run_checks(df, only_pending=True):
+        if check_pending and run_checks(df, only_pending=True, live_slot=table_slot):
             S.flash = "New/pending students checked! Review and push to Google Sheet."
             st.rerun()
-        if check_all and run_checks(df, only_pending=False):
+        if check_all and run_checks(df, only_pending=False, live_slot=table_slot):
             S.flash = "All students re-checked! Review and push to Google Sheet."
             st.rerun()
         if push:
