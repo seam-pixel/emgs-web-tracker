@@ -924,41 +924,61 @@ def main():
     st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
     S = st.session_state
-    for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", "")):
+    for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", ""), ("rail", False)):
         S.setdefault(name, default)
     if "quick" not in S:
         S.quick = clean(pd.DataFrame(columns=COLS))
-    pages = {
-        "⚡ Quick Check": page_quick,
-        "📊 My Google Sheets": page_sheets,
-        "🛂 Single Passport Check": page_single,
-    }
+
+    pages = [
+        ("quick", "⚡", "Quick Check", page_quick),
+        ("sheets", "📊", "My Google Sheets", page_sheets),
+        ("single", "🛂", "Single Passport Check", page_single),
+    ]
+    S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "quick")
+
+    # Apply dynamic width: 72px when collapsed (icons only), 260px when open
+    side_w = "76px" if S.rail else "260px"
+    st.markdown(
+        f"""<style>
+        section[data-testid="stSidebar"] {{
+            width: {side_w} !important;
+            min-width: {side_w} !important;
+            max-width: {side_w} !important;
+        }}
+        </style>""",
+        unsafe_allow_html=True,
+    )
+
     with st.sidebar:
-        st.title("🎓 EMGS Tracker")
-        start = 1 if "sheet" in st.query_params else 0
-        if S.get("mode") not in pages:
-            S["mode"] = list(pages)[start]
-        mode = st.radio(
-            "Mode",
-            list(pages),
-            key="mode",
-            label_visibility="collapsed",
-        )
+        # Toggle button (<< to collapse, >> to expand)
+        if st.button("»" if S.rail else "«  EMGS Tracker", width="stretch", key="toggle_rail"):
+            S.rail = not S.rail
+            st.rerun()
+
+        st.divider()
+        for pid, icon, label, _ in pages:
+            btn_text = icon if S.rail else f"{icon}  {label}"
+            btn_type = "primary" if S.page_id == pid else "secondary"
+            if st.button(btn_text, key=f"nav_{pid}", type=btn_type, width="stretch", help=label):
+                S.page_id = pid
+                st.rerun()
+
         st.divider()
         for label, ok in (("Supabase", get_supabase() is not None and supabase_ok()),
                           ("Google Sheets Write", get_gspread_client() is not None)):
-            color, state = ("#16A34A", "Ready") if ok else ("#94A3B8", "Not connected")
+            color = "#16A34A" if ok else "#94A3B8"
+            text_html = "" if S.rail else f'<span style="font-size:0.85rem;">{label}: {"Ready" if ok else "Off"}</span>'
+            align = "center" if S.rail else "flex-start"
             st.markdown(
-                f'<div style="display:flex;align-items:center;margin:4px 0;">'
-                f'<span class="dot" style="background:{color};flex-shrink:0;"></span>'
-                f'<span class="dot-label">{label}: {state}</span></div>',
+                f'<div title="{label}" style="display:flex;align-items:center;justify-content:{align};gap:8px;margin:6px 0;">'
+                f'<span class="dot" style="background:{color};margin:0;flex-shrink:0;"></span>{text_html}</div>',
                 unsafe_allow_html=True,
             )
+
     if S.flash:
         (st.warning if "not updated" in S.flash else st.success)(S.flash)
         S.flash = ""
-    pages[mode]()
 
-
-if __name__ == "__main__":
-    main()
+    # Render active page
+    active_fn = next(fn for pid, _, _, fn in pages if pid == S.page_id)
+    active_fn()
