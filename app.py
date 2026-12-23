@@ -81,12 +81,27 @@ h1{font-size:1.6rem!important;letter-spacing:-.02em} h2,h3{font-size:1.05rem!imp
     overflow: hidden !important;
     visibility: visible !important;
 }
-[data-testid="stSidebar"][aria-expanded="false"] [data-testid="stMarkdownContainer"],
-[data-testid="stSidebar"][aria-expanded="false"] .stRadio label > div:last-child,
 [data-testid="stSidebar"][aria-expanded="false"] h1,
 [data-testid="stSidebar"][aria-expanded="false"] hr,
-[data-testid="stSidebar"][aria-expanded="false"] .dot-label {
+[data-testid="stSidebar"][aria-expanded="false"] .dot-label,
+[data-testid="stSidebar"][aria-expanded="false"] [data-testid="stRadio"] > label,
+[data-testid="stSidebar"][aria-expanded="false"] .stRadio label > div:first-child {
     display: none !important;
+}
+[data-testid="stSidebar"][aria-expanded="false"] .stRadio label {
+    justify-content: center !important;
+    padding: 8px 0 !important;
+    width: 44px !important;
+    overflow: hidden !important;
+    white-space: nowrap !important;
+}
+[data-testid="stSidebar"][aria-expanded="false"] .stRadio label p {
+    font-size: 0 !important;
+    line-height: 1.4 !important;
+}
+[data-testid="stSidebar"][aria-expanded="false"] .stRadio label p::first-letter {
+    font-size: 1.35rem !important;
+}
 }
 [data-testid="stSidebar"][aria-expanded="false"] .stRadio label {
     justify-content: center !important;
