@@ -31,17 +31,14 @@ def main():
     S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "home")
 
     with st.sidebar:
-        if st.button("»" if S.rail else "«  INSO EMGS", width="stretch", key="toggle_rail"):
-            S.rail = not S.rail
-            st.rerun()
+        st.button("»" if S.rail else "«  INSO EMGS", width="stretch", key="toggle_rail",
+                  on_click=lambda: S.update(rail=not S.rail))
 
         st.divider()
         for pid, icon, label, _ in pages:
             btn_text = icon if S.rail else (f"{icon}  {label}" if icon else label)
-            btn_type = "primary" if S.page_id == pid else "secondary"
-            if st.button(btn_text, key=f"nav_{pid}", type=btn_type, width="stretch", help=label):
-                S.page_id = pid
-                st.rerun()
+            st.button(btn_text, key=f"nav_{pid}", type="primary" if S.page_id == pid else "secondary",
+                      width="stretch", help=label, on_click=S.update, kwargs={"page_id": pid})
 
         st.divider()
         for label, ok in (("Supabase", get_supabase() is not None and supabase_ok()),
@@ -57,12 +54,11 @@ def main():
 
         st.divider()
         about_type = "primary" if S.page_id == "about" else "secondary"
-        if st.button("ℹ️" if S.rail else "ℹ️  About", key="nav_about", type=about_type, width="stretch", help="About"):
-            S.page_id = "about"
-            st.rerun()
+        st.button("ℹ️" if S.rail else "ℹ️  About", key="nav_about", type=about_type, width="stretch",
+                  help="About", on_click=S.update, kwargs={"page_id": "about"})
 
     if S.flash:
-        (st.warning if "not updated" in S.flash else st.success)(S.flash)
+        (st.warning if "not updated" in S.flash or "Supabase note" in S.flash else st.success)(S.flash)
         S.flash = ""
 
     if S.page_id == "about":
