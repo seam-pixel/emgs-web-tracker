@@ -11,7 +11,7 @@ def page_home():
     inso_img = f'<img src="data:image/png;base64,{inso_b64}" style="height:125px;width:125px;border-radius:50%;object-fit:cover;box-shadow:0 4px 12px rgba(139,21,21,0.18);" />' if inso_b64 else ""
 
     # Hero / Header Card
-    st.markdown(
+    st.html(
         f"""
         <div style="
             background:#FFFFFF;
@@ -46,8 +46,7 @@ def page_home():
                 margin-top:8px;
             ">Fast, automated visa application tracking &amp; two-way Google Sheets sync for our office team.</p>
         </div>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
     # Quick Action Navigation Cards
