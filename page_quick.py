@@ -1,10 +1,10 @@
-"""Page 1: Quick Check (Smart auto-detect paste & file upload with Column Mapper)."""
+"""Page 1: Quick Check (Smart auto-detect paste & auto-mapping file upload)."""
 import re
 import pandas as pd
 import streamlit as st
 
 from core import (
-    BASIC, COLS, COUNTRIES, NATIONS, clean, detect, fail, parse_grid,
+    COLS, COUNTRIES, NATIONS, clean, detect, fail,
     read_file, run_checks, show_kpis, show_results,
 )
 
@@ -12,17 +12,12 @@ from core import (
 _COUNTRY_MAP = {c.casefold(): c for c in COUNTRIES}
 _NATION_CODE_MAP = {k.casefold(): v for k, v in NATIONS.items()}
 
-# Date regex: matches "30 Dec 2026 (5)", "01 Jan 2027", "31/12/2027", "2027-01-02", etc.
 _DATE_RE = re.compile(
     r"^\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{2,4}(?:\s*\([^)]*\))?$"
     r"|^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}(?:\s*\([^)]*\))?$",
     re.IGNORECASE,
 )
-
-# Passport regex: alphanumeric 6-12 chars containing at least 4 digits
 _PASSPORT_RE = re.compile(r"^[A-Z0-9]{6,12}$", re.IGNORECASE)
-
-# Common program words to ignore if mixed in
 _PROGRAM_HINTS = (
     "BACHELOR", "MASTER", "DOCTOR", "DIPLOMA", "PHD", "FOUNDATION",
     "OF ", "BUSINESS", "COMPUTER", "ENGINEERING", "ADMINISTRATION", "EDUCATION", "EUDCATION",
@@ -38,6 +33,28 @@ def _find_nationality(token):
     return ""
 
 
+def _guess_header_row(raw_df):
+    """Automatically scans the first 20 rows to find the real header row."""
+    best_row, best_score = 0, 0
+    keywords = ("name", "nama", "student", "passport", "pass", "doc", "country", "nation", "visa", "exp")
+    for r in range(min(20, len(raw_df))):
+        row_vals = [str(x).strip().lower() for x in raw_df.iloc[r] if str(x).strip()]
+        score = sum(1 for val in row_vals if any(k in val for k in keywords))
+        if score > best_score:
+            best_score = score
+            best_row = r
+    return best_row
+
+
+def _find_col_index(cols, keywords):
+    """Finds the best matching column index for a list of keywords."""
+    for i, c in enumerate(cols):
+        low = c.lower()
+        if any(k in low for k in keywords):
+            return i
+    return 0
+
+
 def smart_parse_line(line):
     """Automatically detects Name, Passport, Nationality, and Visa Expiry in ANY order."""
     if "\t" in line:
@@ -49,13 +66,11 @@ def smart_parse_line(line):
 
     if len(parts) < 3:
         return None
-
     if detect(parts[0]) == "Student Name" and ("passport" in line.lower() or "nationality" in line.lower()):
         return "HEADER"
 
     name, passport, nationality, visa_exp = "", "", "", ""
     leftovers = []
-
     for p in parts:
         clean_p = p.strip()
         nat = _find_nationality(clean_p)
@@ -66,29 +81,21 @@ def smart_parse_line(line):
             visa_exp = re.sub(r"\s*\([^)]*\)$", "", clean_p).strip()
             continue
         no_space = clean_p.replace(" ", "")
-        digit_count = sum(ch.isdigit() for ch in no_space)
-        if not passport and _PASSPORT_RE.match(no_space) and digit_count >= 4:
+        if not passport and _PASSPORT_RE.match(no_space) and sum(ch.isdigit() for ch in no_space) >= 4:
             passport = no_space.upper()
             continue
         leftovers.append(clean_p)
 
     for item in leftovers:
-        up = item.upper()
-        if any(h in up for h in _PROGRAM_HINTS) and len(leftovers) > 1:
+        if any(h in item.upper() for h in _PROGRAM_HINTS) and len(leftovers) > 1:
             continue
         if not name:
             name = item
-
     if not name and leftovers:
         name = leftovers[0]
 
     if passport and nationality:
-        return {
-            "Student Name": name,
-            "Passport No": passport,
-            "Nationality": nationality,
-            "VISA EXP": visa_exp,
-        }
+        return {"Student Name": name, "Passport No": passport, "Nationality": nationality, "VISA EXP": visa_exp}
     return None
 
 
@@ -104,7 +111,7 @@ def add_quick(new):
 def page_quick():
     S = st.session_state
     st.title("Quick check")
-    st.caption("Smart paste supported: paste columns in ANY order (Name, Passport, Visa Exp, Program, Nationality).")
+    st.caption("Smart auto-detect: upload any Excel/CSV (any header row) or paste columns in any order.")
     st.subheader("1. Add students")
     up, paste = st.tabs(["Upload file", "Paste list"])
 
@@ -116,17 +123,33 @@ def page_quick():
                 tab = st.selectbox("Tab", list(tabs))
                 raw_df = pd.DataFrame(tabs[tab])
 
-                header_row = st.number_input("Header row number (1 = first row)", min_value=1, max_value=min(20, len(raw_df)), value=1) - 1
+                # Auto-detect the real header row
+                auto_row = _guess_header_row(raw_df)
+                header_row = st.number_input(
+                    "Header row number (auto-detected)",
+                    min_value=1, max_value=min(20, len(raw_df)),
+                    value=auto_row + 1,
+                ) - 1
+
                 df_preview = raw_df.iloc[header_row + 1:].copy()
-                df_preview.columns = [str(c).strip() if str(c).strip() else f"Col_{i}" for i, c in enumerate(raw_df.iloc[header_row])]
+                df_preview.columns = [
+                    str(c).replace("\n", " ").strip() if str(c).strip() else f"Col_{i}"
+                    for i, c in enumerate(raw_df.iloc[header_row])
+                ]
                 cols = ["(None)"] + list(df_preview.columns)
 
-                st.caption("Match your Excel columns below:")
+                # Auto-match columns
+                idx_name = _find_col_index(cols, ("student name", "full name", "name", "nama", "student"))
+                idx_pass = _find_col_index(cols, ("passport", "pass no", "travel doc", "doc no"))
+                idx_nat = _find_col_index(cols, ("nationality", "country", "nation", "citizenship"))
+                idx_exp = _find_col_index(cols, ("visa exp", "expired", "expiry", "pass exp"))
+
+                st.caption("Columns auto-matched! You can adjust them if needed:")
                 m1, m2, m3, m4 = st.columns(4)
-                c_name = m1.selectbox("Student Name column", cols, index=0)
-                c_pass = m2.selectbox("Passport No column", cols, index=0)
-                c_nat = m3.selectbox("Nationality column", cols, index=0)
-                c_exp = m4.selectbox("Visa Expiry column (optional)", cols, index=0)
+                c_name = m1.selectbox("Student Name", cols, index=idx_name)
+                c_pass = m2.selectbox("Passport No", cols, index=idx_pass)
+                c_nat = m3.selectbox("Nationality", cols, index=idx_nat)
+                c_exp = m4.selectbox("Visa Expiry (optional)", cols, index=idx_exp)
 
                 if st.button("Add students from file", type="primary"):
                     if c_pass == "(None)":
