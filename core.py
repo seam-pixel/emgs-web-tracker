@@ -117,7 +117,8 @@ def pkey(v):
 
 
 def nation(v):
-    return NATIONS.get(text(v).upper(), text(v))
+    s = text(v)
+    return NATIONS.get(s.upper()) or next((c for c in COUNTRIES if c.casefold() == s.casefold()), s)
 
 
 def normalize_pct(v):
@@ -137,10 +138,11 @@ def pct_num(v):
 
 
 def parse_date(v):
-    s = text(v)
-    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y", "%m/%d/%Y"):
+    s = re.sub(r"\s*\(.*\)$|[ T]\d\d:\d\d.*$", "", text(v))
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y", "%m/%d/%Y", "%d.%m.%Y",
+                "%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%d-%b-%y"):
         try:
-            return datetime.strptime(s[:10], fmt)
+            return datetime.strptime(s, fmt)
         except ValueError:
             continue
     return None
@@ -162,7 +164,7 @@ def calc_visa_alert(expiry):
     dt = parse_date(expiry)
     if not dt:
         return ""
-    left = (dt - datetime.now()).days
+    left = (dt.date() - datetime.now().date()).days
     if left < 0:
         return f"🚨 Expired ({abs(left)}d ago)"
     return f"⚠️ Exp in {left}d" if left <= 30 else f"OK ({left}d left)"
@@ -206,34 +208,94 @@ def norm_header(v):
     return re.sub(r"[^A-Z]", "", text(v).replace("%", "PERCENT").upper())
 
 
-def detect(name):
-    n = norm_header(name)
-    for target, names in ALIASES.items():
-        if n in names:
-            return target
-    for part, target in (("PASSPORT", "Passport No"), ("NATIONALITY", "Nationality"),
-                         ("VISAEXP", "VISA EXP"), ("EMGS", "EMGS %"), ("STUDENTNAME", "Student Name")):
-        if part in n:
-            return target
+# (column, priority, pattern): lower priority wins, and order resolves overlaps
+HEADER_RULES = [
+    ("Student Name", 0, r"(STUDENT|FULL|APPLICANT)S?(FULL)?NAME|^(NAME|NAMA|STUDENT)$|^NAMEASPER|^NAMEINPASS|^NAMAPELAJAR"),
+    ("VISA EXP", 0, r"VISA.*(EXP|VALID)|EXP.*VISA"),
+    ("VISA EXP", 1, r"^(DATEOF)?EXPIR(Y|ED)(DATE)?$"),
+    ("VISA EXP", 2, r"PASS(PORT)?.*EXP"),
+    ("Passport No", 0, r"(PASSPORT|TRAVELDOC(UMENT)?)(NO|NUM|NUMBER)|^(PASSPORT|PASSNO|PASSNUMBER|DOCNO|DOCUMENTNO)$"),
+    ("Passport No", 1, r"PASSPORT"),
+    ("Nationality", 0, r"NATIONALITY|CITIZENSHIP"),
+    ("Nationality", 1, r"^(COUNTRY|COUNTRYOFORIGIN|NATIONAL|NAT|NEGARA|WARGANEGARA)$"),
+    ("EMGS %", 0, r"^(EMGS(PROGRESS|PERCENT(AGE)?)?|PROGRESS|PERCENT(AGE)?)$"),
+    ("Status", 0, r"^(EMGS|APPLICATION|VISA)?STATUS$"),
+    ("LAST UPDATE DATE", 0, r"^(LAST)?UPDATED?(DATE|ON)?$"),
+]
+
+
+def match_header(value):
+    n = norm_header(value)
+    return next(((t, p) for t, p, rx in HEADER_RULES if re.search(rx, n)), None)
+
+
+def detect(value):
+    hit = match_header(value)
+    return hit[0] if hit else None
+
+
+def map_columns(row):
+    """Return {column: position}, choosing the most specific header for each column."""
+    found = {}
+    for i, value in enumerate(row):
+        hit = match_header(value)
+        if hit and (hit[0] not in found or hit[1] < found[hit[0]][0]):
+            found[hit[0]] = (hit[1], i)
+    return {t: i for t, (_, i) in found.items()}
+
+
+def find_header(grid):
+    return max(range(min(20, len(grid))), key=lambda i: len(map_columns(grid[i])), default=0)
 
 
 def parse_grid(grid):
     if not any(text(v) for row in grid for v in row):
         return clean(pd.DataFrame(columns=COLS)), {"top": [], "names": [], "headers": {}}
-    head = max(range(min(10, len(grid))), key=lambda i: sum(bool(detect(v)) for v in grid[i]))
-    if not {"Student Name", "Passport No"} & {detect(v) for v in grid[head]}:
+    head = find_header(grid)
+    mapping = map_columns(grid[head])
+    if not {"Student Name", "Passport No"} & set(mapping):
         raise ValueError("No header row found. Add columns named 'Name' and 'Passport No'.")
+    targets = {i: t for t, i in mapping.items()}
     names, headers = [], {}
     for i, v in enumerate(grid[head]):
-        name = detect(v)
-        if not name or name in names:
-            name = text(v) or f"Unnamed {i}"
-        while name in names:
+        name = targets.get(i) or text(v) or f"Unnamed {i}"
+        while name in names or (i not in targets and name in COLS):
             name += " (2)"
         names.append(name)
         headers[name] = text(v)
     table = pd.DataFrame([list(r) for r in grid[head + 1:]], columns=names)
     return clean(table, keep_any=True), {"top": grid[:head], "names": names, "headers": headers}
+
+
+def upload_picker(file, key):
+    """Auto-map an uploaded file, asking for columns only if detection fails."""
+    tabs = read_file(file.getvalue(), file.name)
+    tab = st.selectbox("Tab", list(tabs), key=f"{key}_tab")
+    grid = tabs[tab]
+    if not grid:
+        st.warning("This tab is empty.")
+        return None
+    head = find_header(grid)
+    found = map_columns(grid[head])
+    if {"Student Name", "Passport No", "Nationality"} <= set(found):
+        st.success(f"Header found on row {head + 1}: " + ", ".join(
+            f"{t} = {grid[head][found[t]]}" for t in BASIC if t in found))
+    else:
+        st.warning("Some columns were not recognised. Match them below.")
+        head = st.number_input("Header row", 1, len(grid), head + 1, key=f"{key}_{tab}_row") - 1
+        found = map_columns(grid[head])
+        options = [None, *range(len(grid[head]))]
+        for column, target in zip(st.columns(4), BASIC):
+            found[target] = column.selectbox(
+                target, options, index=options.index(found.get(target)), key=f"{key}_{tab}_{head}_{target}",
+                format_func=lambda i: "(None)" if i is None else text(grid[head][i]) or f"Column {i + 1}")
+    if not st.button("Add students from file", type="primary", key=f"{key}_add"):
+        return None
+    if found.get("Passport No") is None:
+        st.error("Select the Passport No column.")
+        return None
+    return pd.DataFrame([{t: row[found[t]] if found.get(t) is not None else "" for t in BASIC}
+                         for row in grid[head + 1:]], columns=BASIC)
 
 
 def read_file(data, filename):
@@ -272,7 +334,14 @@ def fetch_public(link, tab):
 
 
 def fingerprint(grid):
-    return hashlib.sha256(json.dumps(grid, default=str).encode()).hexdigest()
+    """Hash the cell text, ignoring trailing blanks that Google Sheets trims."""
+    rows = [[str(v) for v in r] for r in grid]
+    for r in rows:
+        while r and r[-1] == "":
+            r.pop()
+    while rows and not rows[-1]:
+        rows.pop()
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
 def pull_sheet(sheet):
@@ -296,6 +365,8 @@ def push_sheet(sheet, df, layout):
     if fingerprint(old) != layout["hash"]:
         raise ValueError("The sheet changed after you pulled it. Download your table as a backup, "
                          "then use 'Pull Latest from Sheet'.")
+    if df.empty and len(old) > len(layout["top"]) + 1:
+        raise ValueError("The table is empty. Pushing it would erase every student in the sheet.")
     new = to_values(df, layout)
     rows = max(len(new), len(old))
     cols = max(len(r) for r in new + old)
@@ -303,7 +374,7 @@ def push_sheet(sheet, df, layout):
     if rows > ws.row_count or cols > ws.col_count:
         ws.resize(rows=max(rows, ws.row_count), cols=max(cols, ws.col_count))
     ws.update(values=grid, range_name="A1", value_input_option="RAW")
-    layout["hash"] = fingerprint(ws.get_all_values())
+    layout["hash"] = fingerprint(grid)
 
 
 # ---------- Supabase ----------
@@ -470,11 +541,11 @@ def needs_check(row):
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
-def run_checks(df, only_pending=False, live_slot=None):
-    target_df = df[df.apply(needs_check, axis=1)] if only_pending else df
+def run_checks(df, rows=None, live_slot=None):
+    target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
-        st.info("No new/pending students to check! All rows already have EMGS data.")
+        st.info("No passport numbers to check in this selection.")
         return False
 
     bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)…")
