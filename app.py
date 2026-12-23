@@ -4,6 +4,7 @@ import streamlit as st
 
 from core import COLS, clean, get_gspread_client, get_supabase, supabase_ok
 from page_about import page_about
+from page_auth import page_auth
 from page_home import page_home
 from page_quick import page_quick
 from page_sheets import page_sheets
@@ -20,6 +21,11 @@ def main():
         S.quick = clean(pd.DataFrame(columns=COLS))
 
     has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
+
+    # Login check
+    if "user" not in S or not S.user:
+        page_auth()
+        return
 
     pages = [
         ("home", "🏠", "Home", page_home),
@@ -64,19 +70,32 @@ def main():
             )
 
         st.divider()
-        about_type = "primary" if S.page_id == "about" else "secondary"
-        st.button("ℹ️" if S.rail else "ℹ️  About", key="nav_about", type=about_type, width="stretch",
-                  help="About", on_click=S.update, kwargs={"page_id": "about"})
+        about_text = "ℹ️" if S.rail else "ℹ️  About"
+        st.button(about_text, key="nav_about", type="primary" if S.page_id == "about" else "secondary",
+                  width="stretch", help="About", on_click=S.update, kwargs={"page_id": "about"})
 
+        if not S.rail:
+            st.markdown(
+                f'<div style="font-size:0.82rem;color:#475569;margin:8px 0 6px 0;text-align:center;">'
+                f'👤 <strong>{S.user["name"]}</strong></div>',
+                unsafe_allow_html=True,
+            )
+        if st.button("🚪" if S.rail else "🚪  Logout", key="btn_logout", width="stretch", help="Logout"):
+            S.user = None
+            S.book = None
+            S.pop("picker", None)
+            st.query_params.clear()
+            st.rerun()
+
+    # Show flash message if any
     if S.flash:
-        (st.warning if "not updated" in S.flash or "Supabase note" in S.flash else st.success)(S.flash)
+        st.toast(S.flash, icon="✅")
         S.flash = ""
 
-    if S.page_id == "about":
-        page_about()
-    else:
-        active_fn = next(fn for pid, _, _, fn in pages if pid == S.page_id)
-        active_fn()
+    # Render active page
+    page_map = {pid: fn for pid, _, _, fn in pages}
+    page_map["about"] = page_about
+    page_map.get(S.page_id, page_home)()
 
 
 if __name__ == "__main__":
