@@ -70,6 +70,32 @@ h1{font-size:1.6rem!important;letter-spacing:-.02em} h2,h3{font-size:1.05rem!imp
 [data-testid="stMetricValue"]{font-size:1.7rem;font-weight:700}
 .stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:8px;font-weight:600}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px}
+
+/* Mini-rail sidebar when collapsed (keeps icons visible!) */
+[data-testid="stSidebar"][aria-expanded="false"] {
+    width: 64px !important;
+    min-width: 64px !important;
+    max-width: 64px !important;
+    transform: none !important;
+    margin-left: 0 !important;
+    overflow: hidden !important;
+    visibility: visible !important;
+}
+[data-testid="stSidebar"][aria-expanded="false"] [data-testid="stMarkdownContainer"],
+[data-testid="stSidebar"][aria-expanded="false"] .stRadio label > div:last-child,
+[data-testid="stSidebar"][aria-expanded="false"] h1,
+[data-testid="stSidebar"][aria-expanded="false"] hr,
+[data-testid="stSidebar"][aria-expanded="false"] .dot-label {
+    display: none !important;
+}
+[data-testid="stSidebar"][aria-expanded="false"] .stRadio label {
+    justify-content: center !important;
+    padding: 8px 0 !important;
+    font-size: 1.3rem !important;
+}
+[data-testid="stSidebar"][aria-expanded="false"] [data-testid="stRadio"] > label {
+    display: none !important;
+}
 </style>"""
 
 
@@ -483,17 +509,37 @@ def apply_result(df, key, res):
             df.at[i, "Student Name"] = res["full_name"]
 
 
-def run_checks(df):
-    """Check every passport, updating df in place so partial results survive an interruption."""
-    keys = [k for k in dict.fromkeys(df["Passport No"]) if k]
+def needs_check(row):
+    """Return True only for new/pending/error rows (skip already completed ones)."""
+    pct = text(row.get("EMGS %", "")).lower()
+    color = text(row.get("Color", ""))
+    return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
+
+
+def run_checks(df, only_pending=False):
+    """Check passports with optional Pending-only filter and live table updates."""
+    if only_pending:
+        target_df = df[df.apply(needs_check, axis=1)]
+    else:
+        target_df = df
+    keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
-        st.warning("Add at least one passport number first.")
+        st.info("No new/pending students to check! All rows already have EMGS data.")
         return False
-    bar = st.progress(0.0, text="Starting browser…")
+
+    bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)…")
+    live_box = st.empty()
+    display_cols = [c for c in ["Student Name", "Passport No", "EMGS %", "Status", "LAST UPDATE DATE", "Color"] if c in df.columns]
+
     for n, key in enumerate(keys, 1):
-        bar.progress((n - 1) / len(keys), text=f"Checking {key} ({n} of {len(keys)})")
-        apply_result(df, key, check_emgs(key, df.loc[df["Passport No"] == key, "Nationality"].iloc[0]))
-    bar.progress(1.0, text=f"Checked {len(keys)} passports.")
+        bar.progress((n - 1) / len(keys), text=f"Checking {key} ({n} of {len(keys)})…")
+        nat = df.loc[df["Passport No"] == key, "Nationality"].iloc[0]
+        res = check_emgs(key, nat)
+        apply_result(df, key, res)
+        with live_box.container():
+            st.dataframe(df[display_cols], width="stretch", hide_index=True)
+
+    bar.progress(1.0, text=f"✅ Finished checking {len(keys)} student(s)!")
     return True
 
 
@@ -703,15 +749,26 @@ def page_sheets():
         except Exception as e:
             fail("Could not load this sheet.", e)
     writable = get_gspread_client() is not None
-    a, b, c = st.columns(3)
-    if a.button("Pull Latest from Sheet", width="stretch", help="Replaces unsaved edits with the sheet's content."):
+    a, b, c, d = st.columns(4)
+    if a.button("Pull Latest from Sheet", width="stretch", help="Pulls latest rows and auto-checks only new/pending students."):
         try:
             load_sheet(sheet)
-            st.toast("Pulled the latest rows.")
+            pending_count = int(S.book["df"].apply(needs_check, axis=1).sum())
+            if pending_count > 0:
+                st.toast(f"Found {pending_count} new/pending student(s). Auto-checking…")
+                run_checks(S.book["df"], only_pending=True)
+                S.ver += 1
+                S.flash = f"Pulled & auto-checked {pending_count} new/pending student(s)!"
+                st.rerun()
+            else:
+                st.toast("Pulled latest rows. No new pending students found.")
         except Exception as e:
             fail("Pull failed.", e)
-    check = b.button("Run EMGS Check & Update", type="primary", width="stretch", disabled=not S.book)
-    push = c.button("Save & Push to Google Sheet", width="stretch", disabled=not (S.book and writable))
+
+    check_pending = b.button("⚡ Check New / Pending", type="primary", width="stretch", disabled=not S.book)
+    check_all = c.button("🔄 Re-check All", width="stretch", disabled=not S.book)
+    push = d.button("💾 Save & Push", width="stretch", disabled=not (S.book and writable))
+
     if not S.book:
         return
     if not writable:
@@ -724,11 +781,14 @@ def page_sheets():
         df, num_rows="dynamic", width="stretch", hide_index=True, key=f"editor_{current}_{S.ver}",
         column_order=[c for c in BASIC + RESULT + [x for x in df if x not in COLS] if c not in empty],
         disabled=COMPUTED)
-    if check or push:
+    if check_pending or check_all or push:
         book["df"] = df = clean(edited, keep_any=True)
         S.ver += 1
-        if check and run_checks(df):
-            S.flash = "Check finished. Review the results, then push them to your sheet."
+        if check_pending and run_checks(df, only_pending=True):
+            S.flash = "New/pending students checked! Review and push to Google Sheet."
+            st.rerun()
+        if check_all and run_checks(df, only_pending=False):
+            S.flash = "All students re-checked! Review and push to Google Sheet."
             st.rerun()
         if push:
             try:
@@ -853,17 +913,32 @@ def main():
         S.setdefault(name, default)
     if "quick" not in S:
         S.quick = clean(pd.DataFrame(columns=COLS))
-    pages = {"Quick Check": page_quick, "My Google Sheets": page_sheets, "Single Passport Check": page_single}
+    pages = {
+        "⚡ Quick Check": page_quick,
+        "📊 My Google Sheets": page_sheets,
+        "🛂 Single Passport Check": page_single,
+    }
     with st.sidebar:
-        st.title("EMGS Tracker")
+        st.title("🎓 EMGS Tracker")
         start = 1 if "sheet" in st.query_params else 0
-        S.setdefault("mode", list(pages)[start])
-        mode = st.radio("Mode", list(pages), key="mode")
+        if S.get("mode") not in pages:
+            S["mode"] = list(pages)[start]
+        mode = st.radio(
+            "Mode",
+            list(pages),
+            key="mode",
+            label_visibility="collapsed",
+        )
         st.divider()
         for label, ok in (("Supabase", get_supabase() is not None and supabase_ok()),
                           ("Google Sheets Write", get_gspread_client() is not None)):
             color, state = ("#16A34A", "Ready") if ok else ("#94A3B8", "Not connected")
-            st.markdown(f'<span class="dot" style="background:{color}"></span>{label}: {state}', unsafe_allow_html=True)
+            st.markdown(
+                f'<div style="display:flex;align-items:center;margin:4px 0;">'
+                f'<span class="dot" style="background:{color};flex-shrink:0;"></span>'
+                f'<span class="dot-label">{label}: {state}</span></div>',
+                unsafe_allow_html=True,
+            )
     if S.flash:
         (st.warning if "not updated" in S.flash else st.success)(S.flash)
         S.flash = ""
