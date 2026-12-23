@@ -769,44 +769,81 @@ def page_single():
     res = S.single
     if not res:
         return
-    a, b, c = st.columns(3)
-    a.metric("Progress", res["pct"])
-    b.metric("Status colour", res["color"])
-    c.metric("Last update", res["last_update_date"] or "N/A")
-    st.progress((pct_num(res["pct"]) or 0) / 100)
-    st.text(f"Status: {res['status']}\nName: {res['full_name'] or 'N/A'}\nPassport: {res['doc_no']}")
+
+    # Percentage & EMGS-style color
+    pct_val = pct_num(res["pct"]) or 0
+    color_map = {
+        "Green": "#0E7C3A",   # Original EMGS dark green
+        "Yellow": "#D97706",  # Amber for action needed
+        "Red": "#DC2626",     # Red for alert / rejected
+    }
+    ring_color = next((v for k, v in color_map.items() if k in res["color"]), "#64748B")
+    pct_text = html.escape(str(res["pct"]))
+    status_text = html.escape(str(res["status"]))
+    name_text = html.escape(str(res["full_name"] or "N/A"))
+    doc_text = html.escape(str(res["doc_no"] or "N/A"))
+    date_text = html.escape(str(res["last_update_date"] or "N/A"))
+
+    # Original EMGS-style circular donut chart + Summary card
+    summary_html = f"""
+    <div style="
+        background:#FFFFFF;
+        border:1px solid #F59E0B;
+        border-radius:10px;
+        padding:22px 26px;
+        margin:14px 0 22px 0;
+        box-shadow:0 1px 3px rgba(15,23,42,0.06);
+        display:flex;
+        flex-wrap:wrap;
+        align-items:center;
+        gap:32px;
+    ">
+      <div style="flex:0 0 185px;display:flex;justify-content:center;">
+        <div style="
+            width:170px;height:170px;border-radius:50%;
+            background:conic-gradient({ring_color} 0% {pct_val}%, #9CA3AF {pct_val}% 100%);
+            display:flex;align-items:center;justify-content:center;
+        ">
+          <div style="
+              width:124px;height:124px;border-radius:50%;
+              background:#E5E7EB;
+              display:flex;align-items:center;justify-content:center;
+              font-size:{'2.1rem' if len(pct_text) <= 4 else '1.15rem'};
+              font-weight:700;color:#0F172A;text-align:center;
+          ">{pct_text}</div>
+        </div>
+      </div>
+
+      <div style="flex:1 1 280px;min-width:240px;">
+        <div style="font-size:1.15rem;font-weight:700;color:#0F172A;
+                    border-bottom:2px solid #B91C1C;padding-bottom:6px;margin-bottom:14px;">
+          Summary
+        </div>
+        <div style="line-height:2.0;font-size:0.95rem;color:#1E293B;">
+          <div><strong>Full Name:</strong> &nbsp;{name_text}</div>
+          <div><strong>Travel Document Number:</strong> &nbsp;{doc_text}</div>
+          <div><strong>Application Status:</strong> &nbsp;
+            <span style="color:{ring_color};font-weight:600;">{status_text}</span>
+          </div>
+          <div><strong>Last Update Date:</strong> &nbsp;{date_text}</div>
+        </div>
+        <div style="
+            margin-top:14px;background:#57534E;color:#FFFFFF;
+            font-size:0.8rem;padding:10px 14px;border-radius:6px;
+        ">
+          <strong>IMPORTANT:</strong> Status color updates automatically —
+          <span style="color:#86EFAC;">Green</span> (In Progress / Approved),
+          <span style="color:#FCD34D;">Yellow</span> (Action Needed),
+          <span style="color:#FCA5A5;">Red</span> (Alert / Rejected).
+        </div>
+      </div>
+    </div>
+    """
+    st.markdown(summary_html, unsafe_allow_html=True)
+
     st.subheader("Application history")
     if res["history"]:
         st.dataframe(pd.DataFrame(res["history"]), width="stretch", hide_index=True)
     else:
         st.info("No history found.")
     st.link_button("Verify on EMGS", URL)
-
-
-def main():
-    st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
-    st.markdown(CSS, unsafe_allow_html=True)
-    S = st.session_state
-    for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", "")):
-        S.setdefault(name, default)
-    if "quick" not in S:
-        S.quick = clean(pd.DataFrame(columns=COLS))
-    pages = {"Quick Check": page_quick, "My Google Sheets": page_sheets, "Single Passport Check": page_single}
-    with st.sidebar:
-        st.title("EMGS Tracker")
-        start = 1 if "sheet" in st.query_params else 0
-        S.setdefault("mode", list(pages)[start])
-        mode = st.radio("Mode", list(pages), key="mode")
-        st.divider()
-        for label, ok in (("Supabase", get_supabase() is not None and supabase_ok()),
-                          ("Google Sheets Write", get_gspread_client() is not None)):
-            color, state = ("#16A34A", "Ready") if ok else ("#94A3B8", "Not connected")
-            st.markdown(f'<span class="dot" style="background:{color}"></span>{label}: {state}', unsafe_allow_html=True)
-    if S.flash:
-        (st.warning if "not updated" in S.flash else st.success)(S.flash)
-        S.flash = ""
-    pages[mode]()
-
-
-if __name__ == "__main__":
-    main()
