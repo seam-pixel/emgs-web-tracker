@@ -470,7 +470,7 @@ def needs_check(row):
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
-def run_checks(df, only_pending=False):
+def run_checks(df, only_pending=False, live_slot=None):
     target_df = df[df.apply(needs_check, axis=1)] if only_pending else df
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
@@ -478,16 +478,16 @@ def run_checks(df, only_pending=False):
         return False
 
     bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)…")
-    status_box = st.empty()
+    display_cols = [c for c in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"] if c in df.columns]
 
     for n, key in enumerate(keys, 1):
         bar.progress((n - 1) / len(keys), text=f"Checking {key} ({n} of {len(keys)})…")
         nat = df.loc[df["Passport No"] == key, "Nationality"].iloc[0]
         res = check_emgs(key, nat)
         apply_result(df, key, res)
-        status_box.caption(f"Last checked: **{key}** → {res['pct']} ({res['status']})")
+        if live_slot is not None:
+            live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
 
-    status_box.empty()
     bar.progress(1.0, text=f"✅ Finished checking {len(keys)} student(s)!")
     return True
 
