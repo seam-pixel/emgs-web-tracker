@@ -398,18 +398,23 @@ def push_sheet(sheet, df, layout):
 
 
 # ---------- Supabase ----------
-def db_list_sheets():
-    res = get_supabase().table("watchlists").select("*").eq("source_type", "google_sheet").order("created_at").execute()
+def db_list_sheets(user_id=None):
+    q = get_supabase().table("watchlists").select("*").eq("source_type", "google_sheet")
+    if user_id:
+        q = q.eq("user_id", user_id)
+    res = q.order("created_at").execute()
     return [r for r in res.data or [] if r.get("sheet_url")]
 
 
-def db_save_sheet(name, url, tab, sheet_id=None):
+def db_save_sheet(name, url, tab, sheet_id=None, user_id=None):
     payload = {"name": name, "sheet_url": url, "sheet_tab": tab or None,
                "updated_at": datetime.now(timezone.utc).isoformat()}
     table = get_supabase().table("watchlists")
     if sheet_id:
         table.update(payload).eq("id", sheet_id).execute()
         return sheet_id
+    if user_id:
+        payload["user_id"] = user_id
     payload.update(source_type="google_sheet", auto_track=True)
     return table.insert(payload).execute().data[0]["id"]
 
