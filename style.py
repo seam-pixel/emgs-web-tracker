@@ -28,9 +28,8 @@ h2, h3 { font-size: 1.05rem !important; }
     border-right: 1px solid #E2E8F0;
     transition: width 0.2s ease, min-width 0.2s ease;
 }
-[data-testid="stSidebarCollapseButton"],
-[data-testid="collapsedControl"] {
-    display: none !important;
+@media (min-width: 768px) {
+    [data-testid="stSidebarCollapseButton"], [data-testid="collapsedControl"] { display: none !important; }
 }
 
 /* Cards & Metrics */
@@ -48,6 +47,14 @@ h2, h3 { font-size: 1.05rem !important; }
     border-radius: 8px;
     font-weight: 600;
 }
+
+[data-testid="stMetric"] { border-top: 3px solid #8B1515; }
+[data-testid="stMetricLabel"] { color: #64748B; }
+[data-baseweb="tab-list"] { gap: 24px; border-bottom: 1px solid #E2E8F0; }
+[data-baseweb="tab"][aria-selected="true"] { color: #8B1515; font-weight: 600; }
+[data-baseweb="tab-highlight"] { background: #8B1515; }
+[data-testid="stExpander"] details { background: #FFFFFF; border-radius: 12px; border-color: #E2E8F0; }
+button:focus-visible { outline: 2px solid #8B1515; outline-offset: 2px; }
 
 /* Status dot */
 .dot {
@@ -115,11 +122,11 @@ def apply_styles(is_rail=False, logo_path="emgs_logo.png"):
 
     st.markdown(
         f"""<style>
-        section[data-testid="stSidebar"] {{
+        @media (min-width: 768px) {{ section[data-testid="stSidebar"] {{
             width: {side_w} !important;
             min-width: {side_w} !important;
             max-width: {side_w} !important;
-        }}
+        }} }}
         {logo_css}
         </style>""",
         unsafe_allow_html=True,
