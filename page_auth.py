@@ -47,11 +47,12 @@ def page_auth():
 
         with t_login:
             with st.form("login_form"):
-                email = st.text_input("Email", placeholder="name@example.com").strip()
+                raw_id = st.text_input("Email or Username", placeholder="e.g. demo1 or name@example.com").strip().lower()
+                email = raw_id if "@" in raw_id else f"{raw_id}@inso.local"
                 password = st.text_input("Password", type="password", placeholder="Enter password")
                 if st.form_submit_button("Login", type="primary", use_container_width=True):
-                    if not email or not password:
-                        st.error("Please enter both email and password.")
+                    if not raw_id or not password:
+                        st.error("Please enter both email/username and password.")
                     else:
                         try:
                             res = sb.auth.sign_in_with_password({"email": email, "password": password})
@@ -60,7 +61,7 @@ def page_auth():
                             st.session_state.user = {
                                 "id": user.id,
                                 "email": user.email,
-                                "name": meta.get("full_name") or email.split("@")[0],
+                                "name": meta.get("full_name") or raw_id.split("@")[0],
                             }
                             st.session_state.book = None
                             st.rerun()
