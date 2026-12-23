@@ -1,7 +1,9 @@
-"""Admin-only Page: View all registered users & their saved sheets."""
+"""Admin-only Page: View users, create accounts & manage Admin roles."""
 import pandas as pd
 import streamlit as st
 from core import get_supabase
+
+SUPER_ADMIN = "seam@geomatika.edu.my"
 
 
 def page_admin():
@@ -12,9 +14,9 @@ def page_admin():
             border-radius:12px;padding:18px 24px;margin-bottom:18px;
             box-shadow:0 1px 4px rgba(15,23,42,0.04);
         ">
-            <h1 style="margin:0;color:#0F172A;font-size:1.5rem !important;">👑 Admin Panel — Users Overview</h1>
+            <h1 style="margin:0;color:#0F172A;font-size:1.5rem !important;">👑 Admin Panel — Users &amp; Roles</h1>
             <p style="margin:4px 0 0 0;color:#64748B;font-size:0.9rem;">
-                Only visible to Admin · View all signed-up users and their saved Google Sheets
+                Create new users, promote/demote Admins, and monitor saved Google Sheets
             </p>
         </div>
         """,
@@ -26,34 +28,96 @@ def page_admin():
         st.error("Supabase is not connected.")
         return
 
+    t_list, t_create, t_role = st.tabs([
+        "👥 All Users",
+        "➕ Create New User",
+        "🛡️ Manage Admin Roles",
+    ])
+
     try:
         res = sb.rpc("get_all_users").execute()
         rows = res.data or []
     except Exception as e:
-        st.error(f"Could not load users. Make sure you ran the SQL function in Supabase. Details: {e}")
-        return
+        st.error(f"Could not load users. Details: {e}")
+        rows = []
 
-    if not rows:
-        st.info("No users have signed up yet.")
-        return
+    with t_list:
+        if not rows:
+            st.info("No users have signed up yet.")
+        else:
+            df = pd.DataFrame(rows)
+            df["created_at"] = pd.to_datetime(df["created_at"]).dt.tz_convert("Asia/Kuala_Lumpur").dt.strftime("%d %b %Y, %H:%M")
+            df["role"] = df["is_admin"].apply(lambda x: "👑 Admin" if x else "👤 User")
 
-    df = pd.DataFrame(rows)
-    df["created_at"] = pd.to_datetime(df["created_at"]).dt.tz_convert("Asia/Kuala_Lumpur").dt.strftime("%d %b %Y, %H:%M")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("👥 Total Users", len(df))
+            c2.metric("👑 Total Admins", int(df["is_admin"].sum()))
+            c3.metric("📊 Total Saved Sheets", int(df["sheet_count"].sum()))
 
-    # KPI Summary
-    c1, c2 = st.columns(2)
-    c1.metric("👥 Total Registered Users", len(df))
-    c2.metric("📊 Total Saved Sheets", int(df["sheet_count"].sum()))
+            st.dataframe(
+                df[["full_name", "email", "role", "sheet_count", "created_at"]].rename(columns={
+                    "full_name": "Full Name",
+                    "email": "Email",
+                    "role": "Role",
+                    "sheet_count": "Saved Sheets",
+                    "created_at": "Joined (MYT)",
+                }),
+                width="stretch",
+                hide_index=True,
+            )
 
-    st.subheader("Registered Users List")
-    st.dataframe(
-        df.rename(columns={
-            "full_name": "Full Name",
-            "email": "Email",
-            "sheet_count": "Saved Sheets",
-            "created_at": "Joined Date (MYT)",
-            "user_id": "User ID",
-        }),
-        width="stretch",
-        hide_index=True,
-    )
+    with t_create:
+        st.caption("Create a new account directly from the website without using Supabase Dashboard.")
+        with st.form("admin_create_user", clear_on_submit=True):
+            full_name = st.text_input("Full Name", placeholder="e.g. Nazmul Islam").strip()
+            email_new = st.text_input("Email", placeholder="name@example.com").strip().lower()
+            pass_new = st.text_input("Password (min 6 chars)", type="password")
+            make_admin = st.checkbox("Make this user an Admin 👑")
+
+            if st.form_submit_button("Create Account", type="primary"):
+                if not full_name or not email_new or len(pass_new) < 6:
+                    st.error("Fill in name, email, and a password of at least 6 characters.")
+                else:
+                    try:
+                        sb.auth.sign_up({
+                            "email": email_new,
+                            "password": pass_new,
+                            "options": {"data": {"full_name": full_name}},
+                        })
+                        if make_admin:
+                            sb.table("admin_users").upsert({"email": email_new}).execute()
+                        st.success(f"✅ Created {'Admin' if make_admin else 'User'}: **{full_name}** ({email_new})")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Could not create user: {str(e)[:150]}")
+
+    with t_role:
+        st.caption("Promote any existing user to Admin or remove Admin access.")
+        if not rows:
+            st.info("No users found.")
+        else:
+            options = {r["email"]: f"{r['full_name']} ({r['email']}) — {'👑 Admin' if r['is_admin'] else '👤 User'}" for r in rows}
+            selected_email = st.selectbox("Select User", list(options.keys()), format_func=lambda e: options[e])
+            is_currently_admin = next((r["is_admin"] for r in rows if r["email"] == selected_email), False)
+
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button("👑 Make Admin", type="primary", disabled=is_currently_admin, width="stretch"):
+                    try:
+                        sb.table("admin_users").upsert({"email": selected_email.lower()}).execute()
+                        st.success(f"{selected_email} is now an Admin!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Failed: {e}")
+
+            with c2:
+                is_super = selected_email.lower() == SUPER_ADMIN.lower()
+                if st.button("Remove Admin", disabled=(not is_currently_admin or is_super), width="stretch"):
+                    try:
+                        sb.table("admin_users").delete().eq("email", selected_email.lower()).execute()
+                        st.success(f"Removed Admin role from {selected_email}.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Failed: {e}")
+                if is_super:
+                    st.caption("Super Admin cannot be removed.")
