@@ -478,17 +478,16 @@ def run_checks(df, only_pending=False):
         return False
 
     bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)…")
-    live_box = st.empty()
-    display_cols = [c for c in ["Student Name", "Passport No", "EMGS %", "Status", "LAST UPDATE DATE", "Color"] if c in df.columns]
+    status_box = st.empty()
 
     for n, key in enumerate(keys, 1):
         bar.progress((n - 1) / len(keys), text=f"Checking {key} ({n} of {len(keys)})…")
         nat = df.loc[df["Passport No"] == key, "Nationality"].iloc[0]
         res = check_emgs(key, nat)
         apply_result(df, key, res)
-        with live_box.container():
-            st.dataframe(df[display_cols], width="stretch", hide_index=True)
+        status_box.caption(f"Last checked: **{key}** → {res['pct']} ({res['status']})")
 
+    status_box.empty()
     bar.progress(1.0, text=f"✅ Finished checking {len(keys)} student(s)!")
     return True
 
