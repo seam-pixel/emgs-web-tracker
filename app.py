@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from core import COLS, clean, get_gspread_client, get_supabase, supabase_ok
+from page_about import page_about
 from page_home import page_home
 from page_quick import page_quick
 from page_sheets import page_sheets
@@ -54,12 +55,21 @@ def main():
                 unsafe_allow_html=True,
             )
 
+        st.divider()
+        about_type = "primary" if S.page_id == "about" else "secondary"
+        if st.button("ℹ️" if S.rail else "ℹ️  About", key="nav_about", type=about_type, width="stretch", help="About"):
+            S.page_id = "about"
+            st.rerun()
+
     if S.flash:
         (st.warning if "not updated" in S.flash else st.success)(S.flash)
         S.flash = ""
 
-    active_fn = next(fn for pid, _, _, fn in pages if pid == S.page_id)
-    active_fn()
+    if S.page_id == "about":
+        page_about()
+    else:
+        active_fn = next(fn for pid, _, _, fn in pages if pid == S.page_id)
+        active_fn()
 
 
 if __name__ == "__main__":
