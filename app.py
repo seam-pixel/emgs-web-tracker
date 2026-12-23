@@ -847,3 +847,30 @@ def page_single():
     else:
         st.info("No history found.")
     st.link_button("Verify on EMGS", URL)
+    def main():
+    st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
+    st.markdown(CSS, unsafe_allow_html=True)
+    S = st.session_state
+    for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", "")):
+        S.setdefault(name, default)
+    if "quick" not in S:
+        S.quick = clean(pd.DataFrame(columns=COLS))
+    pages = {"Quick Check": page_quick, "My Google Sheets": page_sheets, "Single Passport Check": page_single}
+    with st.sidebar:
+        st.title("EMGS Tracker")
+        start = 1 if "sheet" in st.query_params else 0
+        S.setdefault("mode", list(pages)[start])
+        mode = st.radio("Mode", list(pages), key="mode")
+        st.divider()
+        for label, ok in (("Supabase", get_supabase() is not None and supabase_ok()),
+                          ("Google Sheets Write", get_gspread_client() is not None)):
+            color, state = ("#16A34A", "Ready") if ok else ("#94A3B8", "Not connected")
+            st.markdown(f'<span class="dot" style="background:{color}"></span>{label}: {state}', unsafe_allow_html=True)
+    if S.flash:
+        (st.warning if "not updated" in S.flash else st.success)(S.flash)
+        S.flash = ""
+    pages[mode]()
+
+
+if __name__ == "__main__":
+    main()
