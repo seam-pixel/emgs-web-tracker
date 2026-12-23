@@ -8,7 +8,7 @@ from page_home import page_home
 from page_quick import page_quick
 from page_sheets import page_sheets
 from page_single import page_single
-from style import apply_styles
+from style import apply_styles, img_to_base64
 
 
 def main():
@@ -31,6 +31,17 @@ def main():
     S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "home")
 
     with st.sidebar:
+        inso_b64 = img_to_base64("inso_logo.png")
+        if inso_b64:
+            size = "40px" if S.rail else "64px"
+            st.markdown(
+                f'<div style="text-align:center;margin-bottom:10px;">'
+                f'<img src="data:image/png;base64,{inso_b64}" '
+                f'style="width:{size};height:{size};border-radius:50%;object-fit:cover;'
+                f'box-shadow:0 2px 8px rgba(139,21,21,0.18);border:2px solid #8B1515;" />'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
         st.button("»" if S.rail else "«  INSO EMGS", width="stretch", key="toggle_rail",
                   on_click=lambda: S.update(rail=not S.rail))
 
