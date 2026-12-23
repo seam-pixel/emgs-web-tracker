@@ -1,5 +1,5 @@
 """EMGS Visa Tracker: Streamlit dashboard with Supabase, Google Sheets and Selenium."""
-import base64, hashlib, html, io, json, os, re, shutil, threading
+import hashlib, html, io, json, os, re, shutil, threading
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -12,6 +12,8 @@ from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
+
+from style import apply_styles, render_donut_card
 
 try:
     from supabase import create_client
@@ -56,27 +58,6 @@ FILLS = {"Green": "C6EFCE", "Yellow": "FFEB9C", "Red": "FFC7CE", "Pending": "DDE
 BADGES = {"✅ Approved": ("#DCFCE7", "#166534"), "🟡 In progress": ("#FEF3C7", "#92400E"),
           "🟠 Action needed": ("#FFEDD5", "#9A3412"), "🔴 Alert": ("#FEE2E2", "#991B1B"),
           "⚪ Pending": ("#F1F5F9", "#475569")}
-CSS = """<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-html,body,.stApp,button,input,textarea,[data-testid="stMarkdownContainer"]{font-family:'Inter',sans-serif}
-.stApp{background:#F8FAFC;color:#0F172A}
-h1{font-size:1.6rem!important;letter-spacing:-.02em} h2,h3{font-size:1.05rem!important}
-#MainMenu,footer,.stDeployButton{display:none}
-[data-testid="stHeader"]{background:transparent}
-.block-container{padding:2.2rem 2rem;max-width:1360px}
-[data-testid="stSidebar"]{background:#fff;border-right:1px solid #E2E8F0;transition:width 0.2s ease,min-width 0.2s ease}
-[data-testid="stMetric"],[data-testid="stForm"]{background:#fff;border:1px solid #E2E8F0;border-radius:12px;
- padding:14px 16px;box-shadow:0 1px 2px rgba(15,23,42,.05)}
-[data-testid="stMetricValue"]{font-size:1.7rem;font-weight:700}
-.stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:8px;font-weight:600}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px}
-
-/* Hide default Streamlit sidebar collapse buttons */
-[data-testid="stSidebarCollapseButton"],
-[data-testid="collapsedControl"] {
-    display: none !important;
-}
-</style>"""
 
 
 # ---------- Connections ----------
@@ -202,7 +183,6 @@ def determine_color(pct, status):
 
 
 def clean(df, keep_any=False):
-    """Normalize values. keep_any=True keeps every non-blank row, so sheet notes are never dropped."""
     df = df.copy()
     for c in COLS:
         if c not in df:
@@ -240,7 +220,6 @@ def detect(name):
 
 
 def parse_grid(grid):
-    """Turn raw rows into (table, layout). The layout remembers title rows and original headers."""
     if not any(text(v) for row in grid for v in row):
         return clean(pd.DataFrame(columns=COLS)), {"top": [], "names": [], "headers": {}}
     head = max(range(min(10, len(grid))), key=lambda i: sum(bool(detect(v)) for v in grid[i]))
@@ -282,7 +261,6 @@ def open_tab(link, tab):
 
 
 def fetch_public(link, tab):
-    """Read-only fallback for link-shared sheets when no service account is configured."""
     m = re.search(r"/spreadsheets/d/(?!e/)([\w-]+)", link)
     if not m:
         raise ValueError("Use a link like docs.google.com/spreadsheets/d/...")
@@ -348,7 +326,6 @@ def db_save_sheet(name, url, tab, sheet_id=None):
 
 
 def db_mirror_students(sheet_id, df):
-    """Keep the students table identical to the sheet and record the sync time."""
     sb, now = get_supabase(), datetime.now(timezone.utc).isoformat()
     fields = dict(zip(["student_name", "passport_no", "nationality", "visa_exp", "emgs_pct", "status",
                        "last_update_date", "stuck_alert", "visa_alert", "color"], BASIC + RESULT))
@@ -490,18 +467,13 @@ def apply_result(df, key, res):
 
 
 def needs_check(row):
-    """Return True only for new/pending/error rows (skip already completed ones)."""
     pct = text(row.get("EMGS %", "")).lower()
     color = text(row.get("Color", ""))
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
 def run_checks(df, only_pending=False):
-    """Check passports with optional Pending-only filter and live table updates."""
-    if only_pending:
-        target_df = df[df.apply(needs_check, axis=1)]
-    else:
-        target_df = df
+    target_df = df[df.apply(needs_check, axis=1)] if only_pending else df
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
         st.info("No new/pending students to check! All rows already have EMGS data.")
@@ -808,74 +780,7 @@ def page_single():
     if not res:
         return
 
-    pct_val = pct_num(res["pct"]) or 0
-    color_map = {
-        "Green": "#0E7C3A",
-        "Yellow": "#D97706",
-        "Red": "#DC2626",
-    }
-    ring_color = next((v for k, v in color_map.items() if k in res["color"]), "#64748B")
-    pct_text = html.escape(str(res["pct"]))
-    status_text = html.escape(str(res["status"]))
-    name_text = html.escape(str(res["full_name"] or "N/A"))
-    doc_text = html.escape(str(res["doc_no"] or "N/A"))
-    date_text = html.escape(str(res["last_update_date"] or "N/A"))
-
-    summary_html = f"""
-    <div style="
-        background:#FFFFFF;
-        border:1px solid #F59E0B;
-        border-radius:10px;
-        padding:22px 26px;
-        margin:14px 0 22px 0;
-        box-shadow:0 1px 3px rgba(15,23,42,0.06);
-        display:flex;
-        flex-wrap:wrap;
-        align-items:center;
-        gap:32px;
-    ">
-      <div style="flex:0 0 185px;display:flex;justify-content:center;">
-        <div style="
-            width:170px;height:170px;border-radius:50%;
-            background:conic-gradient({ring_color} 0% {pct_val}%, #9CA3AF {pct_val}% 100%);
-            display:flex;align-items:center;justify-content:center;
-        ">
-          <div style="
-              width:124px;height:124px;border-radius:50%;
-              background:#E5E7EB;
-              display:flex;align-items:center;justify-content:center;
-              font-size:{'2.1rem' if len(pct_text) <= 4 else '1.15rem'};
-              font-weight:700;color:#0F172A;text-align:center;
-          ">{pct_text}</div>
-        </div>
-      </div>
-
-      <div style="flex:1 1 280px;min-width:240px;">
-        <div style="font-size:1.15rem;font-weight:700;color:#0F172A;
-                    border-bottom:2px solid #B91C1C;padding-bottom:6px;margin-bottom:14px;">
-          Summary
-        </div>
-        <div style="line-height:2.0;font-size:0.95rem;color:#1E293B;">
-          <div><strong>Full Name:</strong> &nbsp;{name_text}</div>
-          <div><strong>Travel Document Number:</strong> &nbsp;{doc_text}</div>
-          <div><strong>Application Status:</strong> &nbsp;
-            <span style="color:{ring_color};font-weight:600;">{status_text}</span>
-          </div>
-          <div><strong>Last Update Date:</strong> &nbsp;{date_text}</div>
-        </div>
-        <div style="
-            margin-top:14px;background:#57534E;color:#FFFFFF;
-            font-size:0.8rem;padding:10px 14px;border-radius:6px;
-        ">
-          <strong>IMPORTANT:</strong> Status color updates automatically —
-          <span style="color:#86EFAC;">Green</span> (In Progress / Approved),
-          <span style="color:#FCD34D;">Yellow</span> (Action Needed),
-          <span style="color:#FCA5A5;">Red</span> (Alert / Rejected).
-        </div>
-      </div>
-    </div>
-    """
-    st.markdown(summary_html, unsafe_allow_html=True)
+    render_donut_card(res, pct_num(res["pct"]) or 0)
 
     st.subheader("Application history")
     if res["history"]:
@@ -885,59 +790,22 @@ def page_single():
     st.link_button("Verify on EMGS", URL)
 
 
-def img_to_base64(path):
-    if os.path.exists(path):
-        with open(path, "rb") as f:
-            return base64.b64encode(f.read()).decode()
-    return ""
-
-
 def main():
     st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
-    st.markdown(CSS, unsafe_allow_html=True)
     S = st.session_state
     for name, default in (("ver", 0), ("book", None), ("single", None), ("flash", ""), ("rail", False)):
         S.setdefault(name, default)
     if "quick" not in S:
         S.quick = clean(pd.DataFrame(columns=COLS))
 
-    logo_b64 = img_to_base64("emgs_logo.png")
+    has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
+
     pages = [
         ("quick", "⚡", "Quick Check", page_quick),
         ("sheets", "📊", "My Google Sheets", page_sheets),
-        ("single", "" if logo_b64 else "🛂", "Single Passport Check", page_single),
+        ("single", "" if has_logo else "🛂", "Single Passport Check", page_single),
     ]
     S.setdefault("page_id", "sheets" if "sheet" in st.query_params else "quick")
-
-    side_w = "76px" if S.rail else "260px"
-    logo_css = ""
-    if logo_b64:
-        logo_css = f"""
-        .st-key-nav_single button::before {{
-            content: "";
-            display: inline-block;
-            width: 22px;
-            height: 22px;
-            background-image: url("data:image/png;base64,{logo_b64}");
-            background-size: contain;
-            background-repeat: no-repeat;
-            background-position: center;
-            margin-right: {"0px" if S.rail else "8px"};
-            vertical-align: middle;
-        }}
-        """
-
-    st.markdown(
-        f"""<style>
-        section[data-testid="stSidebar"] {{
-            width: {side_w} !important;
-            min-width: {side_w} !important;
-            max-width: {side_w} !important;
-        }}
-        {logo_css}
-        </style>""",
-        unsafe_allow_html=True,
-    )
 
     with st.sidebar:
         if st.button("»" if S.rail else "«  EMGS Tracker", width="stretch", key="toggle_rail"):
