@@ -1,4 +1,4 @@
-"""Page 2: My Google Sheets (Pro Edition with 6 Smart Features)."""
+"""Page 2: My Google Sheets (Pro Edition: 6 Smart Features + Direct Excel Upload + Auto-Push Toggle)."""
 import html
 import re
 import pandas as pd
@@ -8,10 +8,10 @@ from core import (
     BASIC, COLS, COMPUTED, COUNTRIES, NATIONS, RESULT, clean,
     db_list_sheets, db_mirror_students, db_save_sheet, detect, fail,
     get_gspread_client, get_supabase, needs_check, pull_sheet,
-    push_sheet, run_checks, show_kpis, show_results, text,
+    push_sheet, read_file, run_checks, show_kpis, show_results, text,
 )
 
-# ---------- Smart Paste Helpers ----------
+# ---------- Smart Paste & Auto-Detect Helpers ----------
 _COUNTRY_MAP = {c.casefold(): c for c in COUNTRIES}
 _NATION_CODE_MAP = {k.casefold(): v for k, v in NATIONS.items()}
 _DATE_RE = re.compile(
@@ -35,8 +35,47 @@ def _find_nationality(token):
     return ""
 
 
+def _guess_header_row(raw_df):
+    best_row, best_score = 0, 0
+    keywords = ("name", "nama", "student", "passport", "pass", "doc", "country", "nation", "visa", "exp")
+    for r in range(min(20, len(raw_df))):
+        row_vals = [str(x).replace("\n", " ").strip().lower() for x in raw_df.iloc[r] if str(x).strip()]
+        score = sum(1 for val in row_vals if any(k in val for k in keywords))
+        if score > best_score:
+            best_score = score
+            best_row = r
+    return best_row
+
+
+def _find_col_index(cols, keywords):
+    for i, c in enumerate(cols):
+        if i == 0:
+            continue
+        low = c.lower()
+        if any(k in low for k in keywords):
+            return i
+    return 0
+
+
+def _auto_detect_sheet(raw_df):
+    header_row = _guess_header_row(raw_df)
+    df_preview = raw_df.iloc[header_row + 1:].copy()
+    df_preview.columns = [
+        str(c).replace("\n", " ").strip() if str(c).strip() else f"Col_{i}"
+        for i, c in enumerate(raw_df.iloc[header_row])
+    ]
+    cols = ["(None)"] + list(df_preview.columns)
+
+    idx_name = _find_col_index(cols, ("student name", "full name", "name", "nama", "student"))
+    idx_pass = _find_col_index(cols, ("passport", "pass no", "travel doc", "doc no"))
+    idx_nat = _find_col_index(cols, ("nationality", "country", "nation", "citizenship"))
+    idx_exp = _find_col_index(cols, ("visa exp", "expired", "expiry", "pass exp"))
+
+    is_complete = bool(idx_name and idx_pass and idx_nat)
+    return header_row, df_preview, cols, idx_name, idx_pass, idx_nat, idx_exp, is_complete
+
+
 def smart_parse_line(line):
-    """Automatically detects Name, Passport, Nationality, and Visa Expiry in ANY order."""
     if "\t" in line:
         parts = [p.strip() for p in line.split("\t") if p.strip()]
     elif "," in line:
@@ -80,24 +119,19 @@ def smart_parse_line(line):
 
 
 def _compute_changelog(before_df, after_df):
-    """Compares before & after dataframes to generate a crisp summary of changes."""
     if before_df is None or after_df is None or before_df.empty or after_df.empty:
         return ""
     b = before_df.set_index("Passport No", drop=False)
     a = after_df.set_index("Passport No", drop=False)
     common = [p for p in a.index if p and p in b.index]
 
-    newly_approved = 0
-    status_changed = 0
-    new_alerts = 0
-
+    newly_approved, status_changed, new_alerts = 0, 0, 0
     for p in common:
-        old_pct = str(b.loc[p, "EMGS %"] if not isinstance(b.loc[p], pd.DataFrame) else b.loc[p].iloc[0]["EMGS %"])
-        new_pct = str(a.loc[p, "EMGS %"] if not isinstance(a.loc[p], pd.DataFrame) else a.loc[p].iloc[0]["EMGS %"])
-        old_st = str(b.loc[p, "Status"] if not isinstance(b.loc[p], pd.DataFrame) else b.loc[p].iloc[0]["Status"])
-        new_st = str(a.loc[p, "Status"] if not isinstance(a.loc[p], pd.DataFrame) else a.loc[p].iloc[0]["Status"])
-        old_col = str(b.loc[p, "Color"] if not isinstance(b.loc[p], pd.DataFrame) else b.loc[p].iloc[0]["Color"])
-        new_col = str(a.loc[p, "Color"] if not isinstance(a.loc[p], pd.DataFrame) else a.loc[p].iloc[0]["Color"])
+        old_row = b.loc[p].iloc[0] if isinstance(b.loc[p], pd.DataFrame) else b.loc[p]
+        new_row = a.loc[p].iloc[0] if isinstance(a.loc[p], pd.DataFrame) else a.loc[p]
+        old_pct, new_pct = str(old_row["EMGS %"]), str(new_row["EMGS %"])
+        old_st, new_st = str(old_row["Status"]), str(new_row["Status"])
+        old_col, new_col = str(old_row["Color"]), str(new_row["Color"])
 
         if old_st != new_st or old_pct != new_pct:
             status_changed += 1
@@ -117,7 +151,6 @@ def _compute_changelog(before_df, after_df):
 
 
 def _get_urgent_df(df):
-    """Filters Red/Alert, Stuck (30+), or Expiring Soon/Expired students."""
     if df.empty:
         return df
     mask = (
@@ -137,6 +170,17 @@ def _format_whatsapp_report(sheet_name, urgent_df):
     if len(urgent_df) > 30:
         lines.append(f"...and {len(urgent_df) - 30} more in the sheet.")
     return "\n".join(lines)
+
+
+def _merge_into_sheet(book, df, new_rows_df):
+    new_df = clean(new_rows_df)
+    merged = clean(pd.concat([df, new_df], ignore_index=True))
+    merged = merged[(merged["Passport No"] == "") | ~merged["Passport No"].duplicated()].reset_index(drop=True)
+    added = len(merged) - len(df)
+    book["df"] = merged
+    st.session_state.ver += 1
+    st.toast(f"Added {added} new student(s)! Click 'Save & Push' to sync to Google Sheet.")
+    st.rerun()
 
 
 def load_sheet(sheet):
@@ -168,7 +212,6 @@ def sheet_form(sheet=None):
 def page_sheets():
     S = st.session_state
 
-    # Clean Dashboard Header
     st.markdown(
         """
         <div style="
@@ -178,7 +221,7 @@ def page_sheets():
         ">
             <h1 style="margin:0;color:#0F172A;font-size:1.5rem !important;">📊 My Google Sheets</h1>
             <p style="margin:4px 0 0 0;color:#64748B;font-size:0.9rem;">
-                Two-way sync · Smart Selective Check · Quick Paste · Urgent Follow-Up · Live Change Log
+                Two-way sync · Smart Selective Check · Live Auto-Push Toggle · Excel Upload · Urgent Follow-Up
             </p>
         </div>
         """,
@@ -199,7 +242,6 @@ def page_sheets():
             sheet_form()
         return
 
-    # Compact Sheet Selector Row
     wanted = st.query_params.get("sheet")
     ids = list(sheets)
     if S.get("picker") not in ids:
@@ -224,7 +266,6 @@ def page_sheets():
             unsafe_allow_html=True,
         )
 
-    # Manage Sheets Expander
     with st.expander("⚙️ Manage Sheets (Add / Edit / Delete)"):
         t_add, t_edit = st.tabs(["+ Add New Sheet", "Edit / Delete Current"])
         with t_add:
@@ -244,7 +285,6 @@ def page_sheets():
                 except Exception as e:
                     fail("Could not delete this entry.", e)
 
-    # Load Sheet Data
     source = (sheet["sheet_url"], sheet.get("sheet_tab"))
     if not S.book or S.book["id"] != sheet["id"] or S.book["source"] != source:
         S.book = None
@@ -260,16 +300,14 @@ def page_sheets():
     book, df = S.book, S.book["df"]
     writable = get_gspread_client() is not None
 
-    # Show Change Log Banner (if available from last check)
     if S.get("last_changelog"):
         st.success(f"📋 **What Changed:** {S.last_changelog}")
 
-    # Top KPI Overview
     show_kpis(df)
 
-    # Smart Selective Check & Quick Actions Card
+    # ---------- Smart Selective Check, Auto-Push Toggle & Action Bar ----------
     with st.container(border=True):
-        c1, c2, c3 = st.columns([2, 2, 1])
+        c1, c2, c3 = st.columns([2, 2, 1.2])
         mode = c1.radio(
             "Smart Check Target:",
             ["Pending Only", "All", "First N", "Last N", "Range", "Specific / 1 Row"],
@@ -309,9 +347,15 @@ def page_sheets():
         with c3:
             urgent_df = _get_urgent_df(df)
             show_urgent = st.toggle(f"🚨 Urgent ({len(urgent_df)})", value=False, key=f"urg_{current}")
+            auto_push = st.toggle(
+                "🔄 Auto-Push to Sheet",
+                value=True,
+                disabled=not writable,
+                help="ON: Automatically pushes results to Google Sheets right after checking. OFF: Review first, then click Save & Push.",
+                key=f"autopush_{current}",
+            )
 
-        # Main Action Buttons
-        a, b, c, d = st.columns(4)
+        a, b, c = st.columns(3)
         if a.button("📥 Pull Latest", width="stretch"):
             try:
                 load_sheet(sheet)
@@ -328,39 +372,86 @@ def page_sheets():
             disabled=len(selected_idx) == 0,
         )
         push = c.button("💾 Save & Push", width="stretch", disabled=not writable)
-        with d:
-            st.popover("➕ Quick Paste Students", width="stretch")
 
-    # Quick Paste Expander (clean & non-intrusive)
-    with st.expander("➕ Add Students Quickly (Smart Paste — any column order)"):
-        with st.form(f"sheet_paste_{current}", clear_on_submit=True):
-            raw = st.text_area(
-                "One student per line (Name, Passport, Visa Exp, Country in any order):",
-                placeholder="ADEN MOHAMED ABDALAH\tP01763127\t30 Dec 2026\tSOMALIA",
-                height=100,
-            )
-            if st.form_submit_button("Add to table", type="primary"):
-                rows, bad = [], []
-                for num, line in enumerate(raw.splitlines(), 1):
-                    if not line.strip():
-                        continue
-                    parsed = smart_parse_line(line)
-                    if parsed == "HEADER":
-                        continue
-                    if parsed:
-                        rows.append(parsed)
+    # ---------- Add Students: Direct Excel/CSV Upload + Smart Paste ----------
+    with st.expander("➕ Add Students to Sheet (Upload Excel/CSV or Smart Paste)"):
+        t_up, t_paste = st.tabs(["📁 Upload Excel / CSV", "📋 Smart Paste List"])
+
+        with t_up:
+            file = st.file_uploader("Upload Excel or CSV file", type=["xlsx", "csv"], key=f"up_{current}")
+            if file:
+                try:
+                    tabs = read_file(file.getvalue(), file.name)
+                    tab = st.selectbox("Select Tab", list(tabs), key=f"tab_{current}")
+                    raw_df = pd.DataFrame(tabs[tab])
+
+                    header_row, df_preview, cols, idx_name, idx_pass, idx_nat, idx_exp, is_complete = _auto_detect_sheet(raw_df)
+
+                    if is_complete:
+                        c_name, c_pass, c_nat, c_exp = cols[idx_name], cols[idx_pass], cols[idx_nat], cols[idx_exp]
+                        exp_txt = f" · Visa Exp = **{c_exp}**" if idx_exp else ""
+                        st.success(
+                            f"✅ Auto-detected (Header Row {header_row + 1}): "
+                            f"Name = **{c_name}** · Passport = **{c_pass}** · Country = **{c_nat}**{exp_txt}"
+                        )
                     else:
-                        bad.append(str(num))
-                if rows:
-                    new_df = clean(pd.DataFrame(rows))
-                    merged = clean(pd.concat([df, new_df], ignore_index=True))
-                    merged = merged[(merged["Passport No"] == "") | ~merged["Passport No"].duplicated()].reset_index(drop=True)
-                    book["df"] = merged
-                    S.ver += 1
-                    st.toast(f"Added {len(merged) - len(df)} new student(s)! Click 'Save & Push' to sync to Google Sheet.")
-                    st.rerun()
-                if bad:
-                    st.error(f"Skipped incomplete lines: {', '.join(bad)}")
+                        st.warning("Could not auto-detect all 3 columns. Match them manually below:")
+                        manual_row = st.number_input("Header row #", 1, min(20, len(raw_df)), header_row + 1, key=f"hr_{current}") - 1
+                        if manual_row != header_row:
+                            df_preview = raw_df.iloc[manual_row + 1:].copy()
+                            df_preview.columns = [
+                                str(col).replace("\n", " ").strip() if str(col).strip() else f"Col_{i}"
+                                for i, col in enumerate(raw_df.iloc[manual_row])
+                            ]
+                            cols = ["(None)"] + list(df_preview.columns)
+                            idx_name = _find_col_index(cols, ("student name", "full name", "name", "nama", "student"))
+                            idx_pass = _find_col_index(cols, ("passport", "pass no", "travel doc", "doc no"))
+                            idx_nat = _find_col_index(cols, ("nationality", "country", "nation", "citizenship"))
+                            idx_exp = _find_col_index(cols, ("visa exp", "expired", "expiry", "pass exp"))
+
+                        m1, m2, m3, m4 = st.columns(4)
+                        c_name = m1.selectbox("Student Name", cols, index=idx_name, key=f"mn_{current}")
+                        c_pass = m2.selectbox("Passport No", cols, index=idx_pass, key=f"mp_{current}")
+                        c_nat = m3.selectbox("Nationality", cols, index=idx_nat, key=f"mna_{current}")
+                        c_exp = m4.selectbox("Visa Expiry (opt)", cols, index=idx_exp, key=f"me_{current}")
+
+                    if st.button("Add uploaded students to sheet", type="primary", key=f"btn_up_{current}"):
+                        if c_pass == "(None)":
+                            st.error("Please select the Passport No column.")
+                        else:
+                            mapped = pd.DataFrame({
+                                "Student Name": df_preview[c_name] if c_name != "(None)" else "",
+                                "Passport No": df_preview[c_pass],
+                                "Nationality": df_preview[c_nat] if c_nat != "(None)" else "",
+                                "VISA EXP": df_preview[c_exp] if c_exp != "(None)" else "",
+                            })
+                            _merge_into_sheet(book, df, mapped)
+                except Exception as e:
+                    fail("Could not read this file.", e)
+
+        with t_paste:
+            with st.form(f"sheet_paste_{current}", clear_on_submit=True):
+                raw = st.text_area(
+                    "One student per line (Name, Passport, Visa Exp, Country in any order):",
+                    placeholder="ADEN MOHAMED ABDALAH\tP01763127\t30 Dec 2026\tSOMALIA",
+                    height=100,
+                )
+                if st.form_submit_button("Add pasted students to sheet", type="primary"):
+                    rows, bad = [], []
+                    for num, line in enumerate(raw.splitlines(), 1):
+                        if not line.strip():
+                            continue
+                        parsed = smart_parse_line(line)
+                        if parsed == "HEADER":
+                            continue
+                        if parsed:
+                            rows.append(parsed)
+                        else:
+                            bad.append(str(num))
+                    if rows:
+                        _merge_into_sheet(book, df, pd.DataFrame(rows))
+                    if bad:
+                        st.error(f"Skipped incomplete lines: {', '.join(bad)}")
 
     # Urgent Follow-Up WhatsApp Export Card
     if show_urgent:
@@ -376,7 +467,6 @@ def page_sheets():
     if not writable:
         st.warning("Read-only: add GCP_SERVICE_ACCOUNT_JSON to your secrets to push changes.")
 
-    # Tabs: Single Live Editor & Search/Export
     tab_edit, tab_export = st.tabs(["✏️ Edit & Live Table", "🔍 Search, Filter & Export"])
 
     with tab_edit:
@@ -393,7 +483,7 @@ def page_sheets():
     with tab_export:
         show_results(clean(edited, keep_any=True), f"sheet_{current}")
 
-    # Handle Smart Selective Check & Push
+    # ---------- Run Selective Check & Auto/Manual Push ----------
     if run_selected or push:
         before_snapshot = df.copy()
         book["df"] = df = clean(edited, keep_any=True)
@@ -407,7 +497,22 @@ def page_sheets():
                     df.update(subset)
                     book["df"] = df
                     S.last_changelog = _compute_changelog(before_snapshot, df)
-                    S.flash = f"Checked {len(valid_idx)} student(s)! Review and click Save & Push."
+
+                    # Auto-Push if toggle is ON
+                    if auto_push and writable:
+                        try:
+                            with st.spinner("Auto-pushing live results to Google Sheets…"):
+                                push_sheet(sheet, df, book["layout"])
+                            try:
+                                db_mirror_students(sheet["id"], df)
+                                S.flash = f"✅ Checked {len(valid_idx)} student(s) & auto-pushed to Google Sheets + Supabase!"
+                            except Exception as e:
+                                S.flash = f"✅ Checked & pushed to Google Sheets! (Supabase note: {str(e)[:120]})"
+                        except Exception as e:
+                            fail("Checked successfully, but Auto-Push failed. Your edits are still here — try 'Save & Push'.", e)
+                            return
+                    else:
+                        S.flash = f"Checked {len(valid_idx)} student(s)! Review and click Save & Push."
                     st.rerun()
 
         if push:
