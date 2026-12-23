@@ -317,7 +317,6 @@ def push_sheet(sheet, df, layout):
     new = to_values(df, layout)
     rows = max(len(new), len(old))
     cols = max(len(r) for r in new + old)
-    # One padded write removes deleted rows without clearing the sheet first
     grid = [list(r) + [""] * (cols - len(r)) for r in new + [[]] * (rows - len(new))]
     if rows > ws.row_count or cols > ws.col_count:
         ws.resize(rows=max(rows, ws.row_count), cols=max(cols, ws.col_count))
@@ -695,7 +694,6 @@ def page_sheets():
             except Exception as e:
                 fail("Could not delete this entry.", e)
 
-    # Never show another sheet's data: drop it before loading a different source
     source = (sheet["sheet_url"], sheet.get("sheet_tab"))
     if not S.book or S.book["id"] != sheet["id"] or S.book["source"] != source:
         S.book = None
@@ -770,12 +768,11 @@ def page_single():
     if not res:
         return
 
-    # Percentage & EMGS-style color
     pct_val = pct_num(res["pct"]) or 0
     color_map = {
-        "Green": "#0E7C3A",   # Original EMGS dark green
-        "Yellow": "#D97706",  # Amber for action needed
-        "Red": "#DC2626",     # Red for alert / rejected
+        "Green": "#0E7C3A",
+        "Yellow": "#D97706",
+        "Red": "#DC2626",
     }
     ring_color = next((v for k, v in color_map.items() if k in res["color"]), "#64748B")
     pct_text = html.escape(str(res["pct"]))
@@ -784,7 +781,6 @@ def page_single():
     doc_text = html.escape(str(res["doc_no"] or "N/A"))
     date_text = html.escape(str(res["last_update_date"] or "N/A"))
 
-    # Original EMGS-style circular donut chart + Summary card
     summary_html = f"""
     <div style="
         background:#FFFFFF;
@@ -847,7 +843,9 @@ def page_single():
     else:
         st.info("No history found.")
     st.link_button("Verify on EMGS", URL)
-    def main():
+
+
+def main():
     st.set_page_config(page_title="EMGS Visa Tracker", page_icon="🎓", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
     S = st.session_state
