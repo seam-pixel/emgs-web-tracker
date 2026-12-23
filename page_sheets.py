@@ -161,7 +161,8 @@ def sheet_form(sheet=None):
                 st.error("Enter a name and a valid Google Sheet URL.")
                 return
             try:
-                saved = db_save_sheet(name.strip(), url.strip(), tab.strip(), sheet.get("id"))
+                user_id = st.session_state.user["id"] if st.session_state.get("user") else None
+                saved = db_save_sheet(name.strip(), url.strip(), tab.strip(), sheet.get("id"), user_id=user_id)
                 st.query_params["sheet"] = str(saved)
                 st.session_state.pop("picker", None)
                 st.rerun()
@@ -192,7 +193,8 @@ def page_sheets():
         st.error("Add SUPABASE_URL and SUPABASE_KEY to your secrets to save sheets.")
         return
     try:
-        sheets = {str(s["id"]): s for s in db_list_sheets()}
+        user_id = S.user["id"] if S.get("user") else None
+        sheets = {str(s["id"]): s for s in db_list_sheets(user_id=user_id)}
     except Exception as e:
         fail("Could not load your saved sheets.", e)
         return
