@@ -1,8 +1,6 @@
 """EMGS Visa Tracker: Main entry point & navigation."""
 import html
-import secrets
 import time
-from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
@@ -22,52 +20,23 @@ SESSION_TIMEOUT = 30 * 60  # 30 minutes in seconds
 
 
 def _restore_session(S):
-    """Restore user session securely via random Supabase token (30-min sliding timeout)."""
-    now = datetime.now(timezone.utc)
-    sb = get_supabase()
-
-    # 1. Active session already in memory
-    if S.get("user"):
-        last = S.get("last_active", 0)
-        if last and (time.time() - last > SESSION_TIMEOUT):
-            token = st.query_params.get("token")
-            if token and sb:
-                try:
-                    sb.table("user_sessions").delete().eq("token", token).execute()
-                except Exception:
-                    pass
-            S.user = None
-            st.query_params.pop("token", None)
-            return False
-        S.last_active = time.time()
-        return True
-
-    # 2. Restore from URL random token after page refresh
-    token = st.query_params.get("token")
-    if token and sb:
-        try:
-            res = sb.table("user_sessions").select("*").eq("token", token).limit(1).execute()
-            if res.data:
-                row = res.data[0]
-                exp = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
-                if exp > now:
-                    S.user = {
-                        "id": row["user_id"],
-                        "email": row["email"],
-                        "name": row["full_name"] or row["email"].split("@")[0],
-                    }
-                    S.last_active = time.time()
-                    # Slide expiry forward by another 30 minutes on activity
-                    new_exp = (now + timedelta(seconds=SESSION_TIMEOUT)).isoformat()
-                    sb.table("user_sessions").update({"expires_at": new_exp}).eq("token", token).execute()
-                    return True
-                else:
-                    sb.table("user_sessions").delete().eq("token", token).execute()
-        except Exception:
-            pass
-
+    """Keep the login in server memory only, with a 30-minute idle timeout."""
     st.query_params.pop("token", None)
-    return False
+    if not S.get("user"):
+        return False
+    if time.time() - S.get("last_active", 0) > SESSION_TIMEOUT:
+        S.clear()
+        return False
+    if time.time() - S.get("verified", 0) > 60:  # signs out deleted accounts
+        try:
+            get_supabase().auth.admin.get_user_by_id(S.user["id"])
+            S.verified = time.time()
+        except Exception as e:
+            if "not found" in str(e).lower():
+                S.clear()
+                return False
+    S.last_active = time.time()
+    return True
 
 
 def main():
@@ -80,7 +49,7 @@ def main():
 
     has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
 
-    # Login check with secure 30-min persistent session
+    # Login check with a 30-minute idle timeout
     if not _restore_session(S):
         page_auth()
         return
@@ -154,16 +123,7 @@ def main():
                 unsafe_allow_html=True,
             )
         if st.button("🚪" if S.rail else "🚪  Logout", key="btn_logout", width="stretch", help="Logout"):
-            token = st.query_params.get("token")
-            if token and get_supabase():
-                try:
-                    get_supabase().table("user_sessions").delete().eq("token", token).execute()
-                except Exception:
-                    pass
-            S.user = None
-            S.book = None
-            S.pop("picker", None)
-            S.pop("last_active", None)
+            S.clear()
             st.query_params.clear()
             st.rerun()
 
@@ -171,6 +131,11 @@ def main():
     if S.flash:
         st.toast(S.flash, icon="✅")
         S.flash = ""
+
+    if S.get("check_failed"):
+        st.warning(f"{S.pop('check_failed')} check(s) failed. Earlier results were kept where available.")
+    else:
+        S.pop("check_failed", None)
 
     # Render active page
     page_map = {pid: fn for pid, _, _, fn in pages}
