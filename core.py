@@ -1,6 +1,6 @@
-"""Core logic for EMGS Visa Tracker: Supabase, Google Sheets, Turbo HTTP & Data helpers."""
-import hashlib, io, json, os, re, shutil, threading, time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Core logic for EMGS Visa Tracker: Supabase, Google Sheets, HTTP checks & data helpers."""
+import hashlib, io, itertools, json, os, re, threading, time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -9,11 +9,6 @@ from bs4 import BeautifulSoup
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from requests.adapters import HTTPAdapter
-from selenium import webdriver
-from selenium.common.exceptions import TimeoutException
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import Select, WebDriverWait
 from urllib3.util.retry import Retry
 import streamlit as st
 
@@ -75,9 +70,6 @@ _HTTP_HEADERS = {
     "Referer": URL,
     "Connection": "keep-alive",
 }
-_FORM_CACHE_LOCK = threading.Lock()
-_FORM_STATE = {"session": None, "action": None, "doc_name": None, "nat_name": None, "nat_map": {}, "base_payload": {}}
-
 
 # ---------- Connections ----------
 def get_secret(key, default=""):
@@ -89,9 +81,22 @@ def get_secret(key, default=""):
     return os.environ.get(key, default)
 
 
+def _supabase_url():
+    return str(get_secret("SUPABASE_URL")).strip().rstrip("/").removesuffix("/rest/v1")
+
+
+def auth_client():
+    """A new client for each sign-in, so one login never changes the shared client."""
+    key = str(get_secret("SUPABASE_ANON_KEY")).strip()
+    if not (create_client and _supabase_url() and key):
+        raise ValueError("Add SUPABASE_ANON_KEY to your Streamlit secrets.")
+    return create_client(_supabase_url(), key)
+
+
 @st.cache_resource
 def get_supabase():
-    url = str(get_secret("SUPABASE_URL")).strip().rstrip("/").removesuffix("/rest/v1")
+    """Shared server-side data client (service_role). Never sign a user in on it."""
+    url = _supabase_url()
     key = str(get_secret("SUPABASE_KEY")).strip()
     if not (create_client and url and key):
         return None
@@ -336,7 +341,11 @@ def open_tab(link, tab):
         return book.worksheet(tab) if tab else book.sheet1
     except gspread.WorksheetNotFound:
         raise ValueError(f"There is no tab named '{tab}'. Check the spelling.")
-    except (PermissionError, gspread.exceptions.APIError, gspread.SpreadsheetNotFound):
+    except gspread.exceptions.APIError as e:
+        if getattr(e.response, "status_code", None) == 429:
+            raise ValueError("Google is rate limiting requests. Wait a minute and retry.")
+        raise ValueError("Google Sheets rejected the request. Check that the sheet is shared as Editor.")
+    except (PermissionError, gspread.SpreadsheetNotFound):
         raise ValueError("Cannot open the sheet. Share it with the service account email as Editor.")
 
 
@@ -398,7 +407,17 @@ def to_values(df, layout):
     return layout["top"] + [header] + df.reindex(columns=names, fill_value="").values.tolist()
 
 
+@st.cache_resource
+def _push_lock(url):
+    return threading.Lock()
+
+
 def push_sheet(sheet, df, layout):
+    with _push_lock(sheet["sheet_url"]):
+        _push_sheet(sheet, df, layout)
+
+
+def _push_sheet(sheet, df, layout):
     ws = open_tab(sheet["sheet_url"], sheet.get("sheet_tab"))
     old = ws.get_all_values()
     if fingerprint(old) != layout["hash"]:
@@ -456,66 +475,59 @@ def db_mirror_students(sheet_id, df):
 
 
 # ---------- EMGS check (Turbo HTTP + High-Concurrency Pool) ----------
+class TransientError(Exception):
+    """A check that failed for a temporary reason and must not be cached."""
+
+
+@st.cache_resource(show_spinner=False)
+def _runtime():
+    """One thread pool for all users, plus per-thread scraping state."""
+    return ThreadPoolExecutor(max_workers=24, thread_name_prefix="emgs"), threading.local()
+
+
 def _build_pooled_session() -> requests.Session:
-    """Create a high-concurrency reusable session with connection pooling & quick retry."""
     s = requests.Session()
     s.headers.update(_HTTP_HEADERS)
-    retry = Retry(total=1, backoff_factor=0.1, status_forcelist=[429, 502, 503, 504])
-    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=retry)
+    retry = Retry(total=1, backoff_factor=0.1, status_forcelist=[429, 502, 503, 504],
+                  respect_retry_after_header=False)
+    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=retry)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s
 
 
 def _get_form_state(force_refresh: bool = False):
-    """Fetch EMGS search form ONCE and reuse cookies, CSRF tokens & nationality map."""
-    with _FORM_CACHE_LOCK:
-        if _FORM_STATE["session"] is not None and not force_refresh:
-            return _FORM_STATE
-
-        session = _build_pooled_session()
-        r1 = session.get(URL, timeout=10)
-        if r1.status_code != 200:
-            return None
-
-        soup = BeautifulSoup(r1.text, "html.parser")
-        form = soup.find("form")
-        if not form:
-            return None
-
-        nat_select = soup.find("select", {"id": "nationality"}) or soup.find("select", {"name": re.compile("nat", re.I)})
-        nat_map = {}
-        if nat_select:
-            for opt in nat_select.find_all("option"):
-                label = opt.get_text(strip=True)
-                if label:
-                    nat_map[label.casefold()] = opt.get("value") or label
-
-        base_payload = {}
-        for inp in form.find_all("input"):
-            name = inp.get("name")
-            if not name:
-                continue
-            itype = (inp.get("type") or "").lower()
-            if itype == "checkbox":
-                base_payload[name] = inp.get("value", "1")
-            elif itype == "hidden":
-                base_payload[name] = inp.get("value", "")
-
-        doc_input = soup.find("input", {"id": "travel_doc_no"}) or soup.find("input", {"name": re.compile("doc|passport", re.I)})
-        action = form.get("action") or URL
-        if action.startswith("/"):
-            action = "https://visa.educationmalaysia.gov.my" + action
-
-        _FORM_STATE.update({
-            "session": session,
-            "action": action,
-            "doc_name": doc_input.get("name") if doc_input else "travel_doc_no",
-            "nat_name": nat_select.get("name") if nat_select else "nationality",
-            "nat_map": nat_map,
-            "base_payload": base_payload,
-        })
-        return _FORM_STATE
+    """Load the EMGS form once per thread and reuse its cookies and CSRF token."""
+    local = _runtime()[1]
+    state = getattr(local, "state", None)
+    if state and not force_refresh:
+        return state
+    if state:
+        state["session"].close()
+    local.state = None
+    session = _build_pooled_session()
+    r = session.get(URL, timeout=8)
+    soup = BeautifulSoup(r.text, "html.parser")
+    form = soup.find("form")
+    sel = soup.find("select", {"id": "nationality"}) or soup.find("select", {"name": re.compile("nat", re.I)})
+    nat_map = {o.get_text(strip=True).casefold(): o.get("value") or o.get_text(strip=True)
+               for o in (sel.find_all("option") if sel else []) if o.get_text(strip=True)}
+    if r.status_code != 200 or not form or not nat_map:
+        session.close()
+        return None
+    payload = {}
+    for inp in form.find_all("input"):
+        kind = (inp.get("type") or "").lower()
+        if inp.get("name") and kind in ("checkbox", "hidden"):
+            payload[inp["name"]] = inp.get("value", "1" if kind == "checkbox" else "")
+    doc = soup.find("input", {"id": "travel_doc_no"}) or soup.find("input", {"name": re.compile("doc|passport", re.I)})
+    action = form.get("action") or URL
+    if action.startswith("/"):
+        action = "https://visa.educationmalaysia.gov.my" + action
+    local.state = {"session": session, "action": action, "nat_map": nat_map, "base_payload": payload,
+                   "doc_name": (doc.get("name") if doc else None) or "travel_doc_no",
+                   "nat_name": sel.get("name") or "nationality"}
+    return local.state
 
 
 def _parse_emgs_html(html_text: str, passport: str):
@@ -529,14 +541,16 @@ def _parse_emgs_html(html_text: str, passport: str):
 
     percent = re.search(r"\d{1,3}\s*%", page)
     if not percent:
-        return result("Not Found", "No record found", passport, ok=True)
+        if re.search(r"no record|no application|record[^\n]{0,20}not found|application[^\n]{0,20}not found", low):
+            return result("Not Found", "No record found", passport, ok=True)
+        return None
 
     def field(label):
         m = re.search(label + r"\s*:\s*([^\n]+)", page, re.I)
         return m.group(1).strip() if m else ""
 
     history = []
-    for tr in res_soup.select("table tbody tr"):
+    for tr in res_soup.select("table tr"):
         cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
         if len(cols) >= 3 and any(cols):
             history.append({"Date": cols[0], "Status": cols[1], "Remark": cols[2]})
@@ -551,10 +565,13 @@ def _parse_emgs_html(html_text: str, passport: str):
                 pass
     latest = max(dated, key=lambda x: x[0]) if dated else None
     status = field(r"Application\s*Status") or (latest[1]["Status"] if latest else "Check Manually")
+    doc = field(r"Travel\s*Document\s*Number")
+    if (doc and pkey(doc) != passport) or (not doc and not history):
+        return None  # not this student's result page
     return result(
         percent.group().replace(" ", ""),
         status,
-        field(r"Travel\s*Document\s*Number") or passport,
+        doc or passport,
         ok=True,
         name=field(r"Full\s*Name"),
         date=latest[0].strftime("%d/%m/%Y") if latest else "",
@@ -563,70 +580,25 @@ def _parse_emgs_html(html_text: str, passport: str):
 
 
 def _scrape_via_http(passport: str, nationality: str):
-    """Ultra-fast single-POST check using pooled session & cached CSRF token."""
+    """Check one passport; return None on a temporary failure."""
     for attempt in (1, 2):
         try:
-            state = _get_form_state(force_refresh=(attempt == 2))
-            if not state or not state["session"]:
-                return None
-
-            nat_value = state["nat_map"].get(nationality.casefold())
-            if not nat_value:
-                return result("Error", f"Check Manually: invalid nationality '{nationality}'", passport)
-
-            payload = dict(state["base_payload"])
-            payload[state["doc_name"]] = passport
-            payload[state["nat_name"]] = nat_value
-
-            r2 = state["session"].post(state["action"], data=payload, timeout=8)
-            if r2.status_code != 200:
-                continue
-
-            parsed = _parse_emgs_html(r2.text, passport)
-            if parsed is not None:
-                return parsed
-        except Exception:
-            if attempt == 2:
-                return None
+            state = _get_form_state(force_refresh=attempt == 2)
+            if state:
+                value = state["nat_map"].get(nationality.casefold())
+                if not value:
+                    return result("Error", f"Check Manually: invalid nationality '{nationality}'", passport)
+                payload = {**state["base_payload"], state["doc_name"]: passport, state["nat_name"]: value}
+                r = state["session"].post(state["action"], data=payload, timeout=8)
+                if r.status_code == 200:
+                    parsed = _parse_emgs_html(r.text, passport)
+                    if parsed is not None:
+                        return parsed
+        except requests.RequestException:
+            pass
+        if attempt == 1:
+            time.sleep(1)
     return None
-
-
-@st.cache_resource
-def browser_lock():
-    return threading.Lock()
-
-
-@st.cache_resource
-def get_cached_driver():
-    options = webdriver.ChromeOptions()
-    for arg in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1366,900"):
-        options.add_argument(arg)
-    options.page_load_strategy = "eager"
-    chrome = shutil.which("chromium") or shutil.which("chromium-browser")
-    path = shutil.which("chromedriver")
-    if chrome:
-        options.binary_location = chrome
-    driver = webdriver.Chrome(service=Service(path) if path else Service(), options=options)
-    driver.set_page_load_timeout(30)
-    return driver
-
-
-def reset_driver():
-    try:
-        get_cached_driver().quit()
-    except Exception:
-        pass
-    get_cached_driver.clear()
-
-
-def get_driver():
-    try:
-        driver = get_cached_driver()
-        _ = driver.current_url
-        return driver
-    except Exception:
-        reset_driver()
-        return get_cached_driver()
 
 
 def result(pct, status, doc, ok=False, name="", date="", history=None):
@@ -634,79 +606,28 @@ def result(pct, status, doc, ok=False, name="", date="", history=None):
                 ok=ok, full_name=name, last_update_date=date, history=history or [])
 
 
-def scrape(driver, passport, nationality):
-    wait = WebDriverWait(driver, 20)
-    driver.get(URL)
-    box = wait.until(lambda d: d.find_element(By.ID, "travel_doc_no"))
-    box.clear()
-    box.send_keys(passport)
-    select = Select(driver.find_element(By.ID, "nationality"))
-    match = [o.text for o in select.options if o.text.strip().casefold() == nationality.casefold()]
-    if not match:
-        return result("Error", f"Check Manually: invalid nationality '{nationality}'", passport)
-    select.select_by_visible_text(match[0])
-    agree = driver.find_element(By.CSS_SELECTOR, "input[type='checkbox']")
-    if not agree.is_selected():
-        driver.execute_script("arguments[0].click();", agree)
-    button = driver.find_element(By.XPATH, "//form//button | //form//input[@type='submit'] | "
-                                 "(//*[contains(text(),'Track My Application')])[last()]")
-    driver.execute_script("arguments[0].click();", button)
-
-    def loaded(d):
-        body = d.find_element(By.TAG_NAME, "body").text
-        low = body.lower()
-        return body if "%" in body or "no record" in low or "not found" in low else False
-
-    page = wait.until(loaded)
-    percent = re.search(r"\d{1,3}\s*%", page)
-    if not percent:
-        return result("Not Found", "No record found", passport, ok=True)
-
-    def field(label):
-        m = re.search(label + r"\s*:\s*([^\n]+)", page, re.I)
-        return m.group(1).strip() if m else ""
-
-    rows = driver.execute_script(
-        "return [...document.querySelectorAll('table tbody tr')].map(r=>[...r.querySelectorAll('td')]"
-        ".map(c=>(c.innerText||c.textContent||'').trim())).filter(c=>c.length>=3 && c.some(x=>x));")
-    history = [dict(Date=r[0], Status=r[1], Remark=r[2]) for r in rows]
-    dated = []
-    for row in history:
-        m = re.search(r"\d{2}/\d{2}/\d{4}", row["Date"])
-        if m:
-            try:
-                dated.append((datetime.strptime(m.group(), "%d/%m/%Y"), row))
-            except ValueError:
-                pass
-    latest = max(dated, key=lambda x: x[0]) if dated else None
-    status = field(r"Application\s*Status") or (latest[1]["Status"] if latest else "Check Manually")
-    return result(percent.group().replace(" ", ""), status, field(r"Travel\s*Document\s*Number") or passport,
-                  ok=True, name=field(r"Full\s*Name"),
-                  date=latest[0].strftime("%d/%m/%Y") if latest else "", history=history)
-
-
-@st.cache_data(ttl=900, show_spinner=False, max_entries=5000)  # 15 minutes cache
+@st.cache_data(ttl=900, show_spinner=False, max_entries=5000)
 def _cached_success_check(passport: str, nationality: str):
-    """Fast HTTP check with quick retry; skips heavy Selenium during bulk runs."""
     res = _scrape_via_http(passport, nationality)
-    if res is not None:
-        return res
-    # Quick second HTTP try instead of waiting 15s for Chrome/Selenium
-    res = _scrape_via_http(passport, nationality)
-    if res is not None:
-        return res
-    return result("Error", "Check Manually: EMGS slow/timeout", passport)
+    if res is None:
+        raise TransientError  # exceptions are never cached
+    return res
 
 
 def check_emgs(passport, nationality):
     passport, nationality = pkey(passport), nation(nationality)
     if not passport or not nationality:
         return result("Missing Data", "Check Passport/Nationality", passport)
-    return _cached_success_check(passport, nationality)
+    try:
+        return _cached_success_check(passport, nationality)
+    except TransientError:
+        return result("Error", "Check Manually: EMGS slow/timeout", passport)
 
 
 def apply_result(df, key, res):
     for i in df.index[df["Passport No"] == key]:
+        if not res["ok"] and pct_num(df.at[i, "EMGS %"]) is not None:
+            continue  # keep the last good result
         if res["ok"] or pct_num(df.at[i, "EMGS %"]) is None:
             df.at[i, "EMGS %"] = res["pct"]
         df.at[i, "Status"] = res["status"]
@@ -725,49 +646,49 @@ def needs_check(row):
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
-def run_checks(df, rows=None, live_slot=None, max_workers: int = 24, chunk_size: int = 50):
-    """High-speed parallel bulk checker with safe chunking & smooth live table updates."""
+def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
+    """Parallel bulk check on the shared pool, with a live table."""
     target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
         st.info("No passport numbers to check in this selection.")
         return False
 
-    bar = st.progress(0.0, text=f"Starting turbo check for {len(keys)} student(s)...")
+    bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)...")
     display_cols = [
         c for c in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"]
         if c in df.columns
     ]
     key_to_nat = {k: df.loc[df["Passport No"] == k, "Nationality"].iloc[0] for k in keys}
 
-    done = 0
-    last_draw = 0.0
-    total = len(keys)
-    chunks = [keys[i : i + chunk_size] for i in range(0, total, chunk_size)]
-
-    for ci, batch in enumerate(chunks):
-        workers = min(max_workers, len(batch))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(check_emgs, k, key_to_nat[k]): k for k in batch}
-            for future in as_completed(futures):
-                key = futures[future]
+    executor = _runtime()[0]
+    total, done, failed, last_draw = len(keys), 0, 0, 0.0
+    queue, pending = iter(keys), {}
+    try:
+        while True:
+            for k in itertools.islice(queue, per_user - len(pending)):
+                pending[executor.submit(check_emgs, k, key_to_nat[k])] = k
+            if not pending:
+                break
+            ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in ready:
+                key = pending.pop(future)
                 done += 1
                 try:
                     res = future.result()
                 except Exception as e:
                     res = result("Error", f"Check Manually: {str(e)[:60]}", key)
+                failed += not res["ok"]
                 apply_result(df, key, res)
                 bar.progress(done / total, text=f"Checked {done} of {total} ({key})...")
-
-                # Smooth live update: redraw table at most every 0.35s so it stays ultra-fast
                 now = time.monotonic()
                 if live_slot is not None and (now - last_draw >= 0.35 or done == total):
                     live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
                     last_draw = now
-
-        # Tiny cooldown between 50-student batches so EMGS doesn't throttle/block requests
-        if ci < len(chunks) - 1:
-            time.sleep(0.2)
+    finally:  # a rerun or Stop must not leave queued work behind
+        for future in pending:
+            future.cancel()
+    st.session_state["check_failed"] = failed
 
     bar.progress(1.0, text=f"Finished checking {total} student(s)!")
     return True
