@@ -2,6 +2,7 @@
 import html
 import time
 
+import extra_streamlit_components as stx
 import pandas as pd
 import streamlit as st
 
@@ -17,25 +18,66 @@ from style import apply_styles, img_to_base64
 
 ADMIN_EMAILS = {"seam@geomatika.edu.my"}
 SESSION_TIMEOUT = 30 * 60  # 30 minutes in seconds
+COOKIE_KEYS = ("inso_user_id", "inso_user_email", "inso_user_name", "inso_last_active")
 
 
-def _restore_session(S):
-    """Keep the login in server memory only, with a 30-minute idle timeout."""
+def _clear_cookies(cookie_manager):
+    """Remove all session cookies on logout or expiry."""
+    for k in COOKIE_KEYS:
+        try:
+            cookie_manager.delete(k, key=f"del_{k}")
+        except Exception:
+            pass
+
+
+def _restore_session(S, cookie_manager):
+    """Restore login from browser cookies (survives refresh/back) with a 30-minute idle timeout."""
     st.query_params.pop("token", None)
+    now = time.time()
+
+    # 1. If server session is empty (e.g., after Refresh or Back), try restoring from cookie
     if not S.get("user"):
-        return False
-    if time.time() - S.get("last_active", 0) > SESSION_TIMEOUT:
+        uid = cookie_manager.get("inso_user_id")
+        last_active_str = cookie_manager.get("inso_last_active")
+        if uid and last_active_str:
+            try:
+                last_active = float(last_active_str)
+                if (now - last_active) < SESSION_TIMEOUT:
+                    S.user = {
+                        "id": uid,
+                        "email": cookie_manager.get("inso_user_email") or "",
+                        "name": cookie_manager.get("inso_user_name") or "User",
+                    }
+                    S.last_active = now
+                    S.verified = now
+                    cookie_manager.set("inso_last_active", str(now), max_age=SESSION_TIMEOUT, key="upd_active")
+                else:
+                    _clear_cookies(cookie_manager)
+                    return False
+            except ValueError:
+                _clear_cookies(cookie_manager)
+                return False
+        else:
+            return False
+
+    # 2. Check 30-minute idle timeout for active session
+    if now - S.get("last_active", now) > SESSION_TIMEOUT:
         S.clear()
+        _clear_cookies(cookie_manager)
         return False
-    if time.time() - S.get("verified", 0) > 60:  # signs out deleted accounts
+
+    # 3. Verify account still exists in Supabase every 60 seconds
+    if now - S.get("verified", 0) > 60:
         try:
             get_supabase().auth.admin.get_user_by_id(S.user["id"])
-            S.verified = time.time()
+            S.verified = now
         except Exception as e:
             if "not found" in str(e).lower():
                 S.clear()
+                _clear_cookies(cookie_manager)
                 return False
-    S.last_active = time.time()
+
+    S.last_active = now
     return True
 
 
@@ -48,9 +90,10 @@ def main():
         S.quick = clean(pd.DataFrame(columns=COLS))
 
     has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
+    cookie_manager = stx.CookieManager(key="inso_cookie_mgr")
 
-    # Login check with a 30-minute idle timeout
-    if not _restore_session(S):
+    # Login check with persistent cookie + 30-minute idle timeout
+    if not _restore_session(S, cookie_manager):
         page_auth()
         return
 
@@ -123,8 +166,10 @@ def main():
                 unsafe_allow_html=True,
             )
         if st.button("🚪" if S.rail else "🚪  Logout", key="btn_logout", width="stretch", help="Logout"):
+            _clear_cookies(cookie_manager)
             S.clear()
             st.query_params.clear()
+            time.sleep(0.2)
             st.rerun()
 
     # Show flash message if any
