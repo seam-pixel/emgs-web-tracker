@@ -1,7 +1,6 @@
 """Login & Sign Up Page using Supabase Auth with 30-min persistent session cookies."""
 import time
 
-import extra_streamlit_components as stx
 import streamlit as st
 from core import auth_client, get_supabase
 from style import img_to_base64
@@ -21,7 +20,6 @@ def _save_session_token(user_dict, cookie_manager):
 
 
 def page_auth(cookie_manager):
-
     ugm_b64 = img_to_base64("ugm_logo.png")
     inso_b64 = img_to_base64("inso_logo.png")
     ugm_img = f'<img src="data:image/png;base64,{ugm_b64}" style="height:56px;object-fit:contain;" />' if ugm_b64 else ""
@@ -84,7 +82,7 @@ def page_auth(cookie_manager):
                             st.session_state.book = None
                             st.session_state.page_id = "home"
                             _save_session_token(user_dict, cookie_manager)
-                            time.sleep(0.2)
+                            time.sleep(0.8)
                             st.rerun()
                         except Exception as e:
                             st.error(f"Login failed: {str(e)[:120]}")
@@ -124,7 +122,7 @@ def page_auth(cookie_manager):
                                 st.session_state.page_id = "home"
                                 _save_session_token(user_dict, cookie_manager)
                                 st.success("Account created! Logging you in...")
-                                time.sleep(0.2)
+                                time.sleep(0.8)
                                 st.rerun()
                             elif user:
                                 st.success("🎉 Account created! Please go to the Login tab and sign in.")
