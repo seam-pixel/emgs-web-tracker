@@ -90,10 +90,11 @@ def page_admin():
                 else:
                     login_email = user_input if "@" in user_input else f"{user_input}@inso.local"
                     try:
-                        sb.auth.sign_up({
+                        sb.auth.admin.create_user({
                             "email": login_email,
                             "password": pass_new,
-                            "options": {"data": {"full_name": full_name}},
+                            "email_confirm": True,
+                            "user_metadata": {"full_name": full_name},
                         })
                         if make_admin:
                             sb.table("admin_users").upsert({"email": login_email}).execute()
@@ -102,7 +103,6 @@ def page_admin():
                             f"**Login Username:** `{user_input}`\n\n"
                             f"**Password:** `{pass_new}`"
                         )
-                        st.rerun()
                     except Exception as e:
                         st.error(f"Could not create user: {str(e)[:150]}")
 
@@ -124,7 +124,7 @@ def page_admin():
                 if st.button("👑 Make Admin", type="primary", disabled=is_currently_admin, width="stretch"):
                     try:
                         sb.table("admin_users").upsert({"email": selected_email.lower()}).execute()
-                        st.success(f"{selected_email} is now an Admin!")
+                        st.session_state.flash = f"{selected_email} is now an Admin!"
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed: {e}")
@@ -133,7 +133,7 @@ def page_admin():
                 if st.button("Remove Admin", disabled=(not is_currently_admin or is_super), width="stretch"):
                     try:
                         sb.table("admin_users").delete().eq("email", selected_email.lower()).execute()
-                        st.success(f"Removed Admin role from {selected_email}.")
+                        st.session_state.flash = f"Removed Admin role from {selected_email}."
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed: {e}")
@@ -142,7 +142,7 @@ def page_admin():
                 if st.button("🗑️ Delete User", disabled=is_super, width="stretch"):
                     try:
                         sb.rpc("delete_user_by_admin", {"target_email": selected_email}).execute()
-                        st.success(f"Deleted user: {selected_email.replace('@inso.local', '')}")
+                        st.session_state.flash = f"Deleted user: {selected_email.replace('@inso.local', '')}"
                         st.rerun()
                     except Exception as e:
                         st.error(f"Delete failed: {e}")
@@ -219,23 +219,24 @@ def page_admin():
 
         # Live Connectivity Latency Check
         st.subheader("🌐 Connectivity Speed (Latency)")
-        k1, k2 = st.columns(2)
+        if st.button("Test latency"):
+            k1, k2 = st.columns(2)
 
-        with k1:
-            t0 = time.perf_counter()
-            try:
-                r = requests.get(URL, timeout=8)
-                ms = (time.perf_counter() - t0) * 1000
-                status_txt = "Online" if r.status_code == 200 else f"HTTP {r.status_code}"
-                st.metric("EMGS Website", f"{ms:.0f} ms", status_txt)
-            except Exception as e:
-                st.metric("EMGS Website", "Offline", str(e)[:30])
+            with k1:
+                t0 = time.perf_counter()
+                try:
+                    r = requests.get(URL, timeout=8)
+                    ms = (time.perf_counter() - t0) * 1000
+                    status_txt = "Online" if r.status_code == 200 else f"HTTP {r.status_code}"
+                    st.metric("EMGS Website", f"{ms:.0f} ms", status_txt)
+                except Exception as e:
+                    st.metric("EMGS Website", "Offline", str(e)[:30])
 
-        with k2:
-            t0 = time.perf_counter()
-            try:
-                sb.table("watchlists").select("id").limit(1).execute()
-                ms = (time.perf_counter() - t0) * 1000
-                st.metric("Supabase DB", f"{ms:.0f} ms", "Connected")
-            except Exception as e:
-                st.metric("Supabase DB", "Error", str(e)[:30])
+            with k2:
+                t0 = time.perf_counter()
+                try:
+                    sb.table("watchlists").select("id").limit(1).execute()
+                    ms = (time.perf_counter() - t0) * 1000
+                    st.metric("Supabase DB", f"{ms:.0f} ms", "Connected")
+                except Exception as e:
+                    st.metric("Supabase DB", "Error", str(e)[:30])
