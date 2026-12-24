@@ -94,7 +94,7 @@ def main():
 
     # Login check with persistent cookie + 30-minute idle timeout
     if not _restore_session(S, cookie_manager):
-        page_auth()
+        page_auth(cookie_manager)
         return
 
     # Dynamic Admin Check (from Supabase + Super Admin fallback)
