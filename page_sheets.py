@@ -143,6 +143,14 @@ def _merge_into_sheet(book, df, new_rows_df):
     st.rerun()
 
 
+def _current_df(book, current):
+    """Return the table including unsaved editor changes."""
+    draft = book.get("draft")
+    if draft and draft[0] == f"editor_{current}_{st.session_state.ver}":
+        return clean(draft[1], keep_any=True)
+    return book["df"]
+
+
 def load_sheet(sheet):
     S = st.session_state
     df, layout = pull_sheet(sheet)
@@ -245,6 +253,13 @@ def page_sheets():
             unsafe_allow_html=True,
         )
 
+    # If the tab list cannot be loaded, stay on the tab already open so edits are not reloaded away
+    if not available_tabs and S.book and S.book["id"] == sheet["id"] and S.book["source"][0] == sheet["sheet_url"]:
+        sheet["sheet_tab"] = S.book["source"][1]
+    # Database records follow the saved tab only
+    saved_record_tab = sheets[current].get("sheet_tab") or (available_tabs or [None])[0]
+    is_saved_tab = sheet.get("sheet_tab") == saved_record_tab
+
     source = (sheet["sheet_url"], sheet.get("sheet_tab"))
     if not S.book or S.book["id"] != sheet["id"] or S.book["source"] != source:
         S.book = None
@@ -272,7 +287,7 @@ def page_sheets():
                     try:
                         mapped = upload_picker(file, f"up_{current}")
                         if mapped is not None:
-                            _merge_into_sheet(S.book, S.book["df"], mapped)
+                            _merge_into_sheet(S.book, _current_df(S.book, current), mapped)
                     except Exception as e:
                         fail("Could not read this file.", e)
 
@@ -299,7 +314,7 @@ def page_sheets():
                             else:
                                 bad.append(str(num))
                         if rows:
-                            _merge_into_sheet(S.book, S.book["df"], pd.DataFrame(rows))
+                            _merge_into_sheet(S.book, _current_df(S.book, current), pd.DataFrame(rows))
                         if bad:
                             st.error(f"Skipped incomplete lines: {', '.join(bad)}")
 
@@ -467,8 +482,9 @@ def page_sheets():
                             with st.spinner("Auto-pushing live results to Google Sheets…"):
                                 push_sheet(sheet, df, book["layout"])
                             try:
-                                db_mirror_students(sheet["id"], df)
-                                S.flash = f"✅ Checked {len(rows)} student(s) & auto-pushed to Google Sheets + Supabase!"
+                                if is_saved_tab:
+                                    db_mirror_students(sheet["id"], df)
+                                S.flash = f"✅ Checked {len(rows)} student(s) & auto-pushed to Google Sheets{' + Supabase' if is_saved_tab else ''}!"
                             except Exception as e:
                                 S.flash = f"✅ Checked & pushed to Google Sheets! (Supabase note: {str(e)[:120]})"
                         except Exception as e:
@@ -486,8 +502,9 @@ def page_sheets():
                 fail("Push failed. Your edits are still here.", e)
                 return
             try:
-                db_mirror_students(sheet["id"], df)
-                S.flash = "Saved to Google Sheets & Supabase."
+                if is_saved_tab:
+                    db_mirror_students(sheet["id"], df)
+                S.flash = "Saved to Google Sheets & Supabase." if is_saved_tab else "Saved to Google Sheets."
                 book.pop("changelog", None)
             except Exception as e:
                 S.flash = f"Google Sheet saved, but Supabase was not updated: {str(e)[:150]}"
