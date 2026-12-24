@@ -1,7 +1,10 @@
-"""Admin-only Page: View users, create accounts, manage Admin roles & delete users."""
+"""Admin-only Page: View users, create accounts, manage Admin roles & monitor system health."""
+import time
 import pandas as pd
+import psutil
+import requests
 import streamlit as st
-from core import get_supabase
+from core import URL, get_supabase
 
 SUPER_ADMIN = "seam@geomatika.edu.my"
 
@@ -16,7 +19,7 @@ def page_admin():
         ">
             <h1 style="margin:0;color:#0F172A;font-size:1.5rem !important;">👑 Admin Panel — Users &amp; Roles</h1>
             <p style="margin:4px 0 0 0;color:#64748B;font-size:0.9rem;">
-                Create new users, promote/demote Admins, delete users, and monitor saved Google Sheets
+                Create new users, promote/demote Admins, delete users, and monitor system health
             </p>
         </div>
         """,
@@ -28,10 +31,11 @@ def page_admin():
         st.error("Supabase is not connected.")
         return
 
-    t_list, t_create, t_role = st.tabs([
+    t_list, t_create, t_role, t_sys = st.tabs([
         "👥 All Users",
         "➕ Create New User",
         "🛡️ Manage / Delete Users",
+        "📊 System Monitor",
     ])
 
     try:
@@ -145,3 +149,45 @@ def page_admin():
 
             if is_super:
                 st.caption("Super Admin cannot be removed or deleted.")
+
+    with t_sys:
+        st.caption("Click Refresh to check current server RAM, CPU, and live connectivity speed.")
+        if st.button("🔄 Refresh Stats", type="primary"):
+            st.rerun()
+
+        # Server RAM & CPU
+        vm = psutil.virtual_memory()
+        proc = psutil.Process()
+        app_ram_mb = proc.memory_info().rss / (1024 * 1024)
+        total_ram_mb = vm.total / (1024 * 1024)
+        cpu_pct = psutil.cpu_percent(interval=0.2)
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("🧠 App RAM Usage", f"{app_ram_mb:.1f} MB")
+        c2.metric("💾 System RAM Used", f"{vm.percent}%", f"{vm.used / (1024**3):.2f} / {total_ram_mb / 1024:.2f} GB")
+        c3.metric("⚡ CPU Usage", f"{cpu_pct}%")
+
+        st.divider()
+
+        # Live Connectivity Latency Check
+        st.subheader("🌐 Connectivity Speed (Latency)")
+        k1, k2 = st.columns(2)
+
+        with k1:
+            t0 = time.perf_counter()
+            try:
+                r = requests.get(URL, timeout=8)
+                ms = (time.perf_counter() - t0) * 1000
+                status_txt = "Online" if r.status_code == 200 else f"HTTP {r.status_code}"
+                st.metric("EMGS Website", f"{ms:.0f} ms", status_txt)
+            except Exception as e:
+                st.metric("EMGS Website", "Offline", str(e)[:30])
+
+        with k2:
+            t0 = time.perf_counter()
+            try:
+                sb.table("watchlists").select("id").limit(1).execute()
+                ms = (time.perf_counter() - t0) * 1000
+                st.metric("Supabase DB", f"{ms:.0f} ms", "Connected")
+            except Exception as e:
+                st.metric("Supabase DB", "Error", str(e)[:30])
