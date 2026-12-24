@@ -1,8 +1,27 @@
-"""Login & Sign Up Page using Supabase Auth."""
+"""Login & Sign Up Page using Supabase Auth with secure random session tokens."""
+import secrets
 import time
+from datetime import datetime, timedelta, timezone
+
 import streamlit as st
 from core import get_supabase
 from style import img_to_base64
+
+
+def _save_session_token(sb, user, full_name):
+    """Create a cryptographically random 30-min session token in Supabase."""
+    token = secrets.token_urlsafe(32)
+    exp = (datetime.now(timezone.utc) + timedelta(seconds=1800)).isoformat()
+    sb.table("user_sessions").insert({
+        "token": token,
+        "user_id": str(user.id),
+        "email": user.email,
+        "full_name": full_name,
+        "expires_at": exp,
+    }).execute()
+    st.query_params.pop("sid", None)
+    st.query_params.pop("ts", None)
+    st.query_params["token"] = token
 
 
 def page_auth():
@@ -59,16 +78,16 @@ def page_auth():
                             res = sb.auth.sign_in_with_password({"email": email, "password": password})
                             user = res.user
                             meta = user.user_metadata or {}
+                            full_name = meta.get("full_name") or raw_id.split("@")[0]
                             st.session_state.user = {
                                 "id": user.id,
                                 "email": user.email,
-                                "name": meta.get("full_name") or raw_id.split("@")[0],
+                                "name": full_name,
                             }
                             st.session_state.book = None
                             st.session_state.page_id = "home"
                             st.session_state.last_active = time.time()
-                            st.query_params["sid"] = str(user.id)
-                            st.query_params["ts"] = str(int(time.time()))
+                            _save_session_token(sb, user, full_name)
                             st.rerun()
                         except Exception as e:
                             st.error(f"Login failed: {str(e)[:120]}")
@@ -97,8 +116,7 @@ def page_auth():
                                 st.session_state.book = None
                                 st.session_state.page_id = "home"
                                 st.session_state.last_active = time.time()
-                                st.query_params["sid"] = str(res.user.id)
-                                st.query_params["ts"] = str(int(time.time()))
+                                _save_session_token(sb, res.user, full_name)
                                 st.rerun()
                             else:
                                 st.success("Account created! Please check your email to confirm, then Login.")
