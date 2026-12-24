@@ -7,3 +7,4 @@ gspread>=6
 google-auth
 beautifulsoup4
 psutil
+extra-streamlit-components
