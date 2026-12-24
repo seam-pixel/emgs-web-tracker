@@ -141,13 +141,29 @@ def page_quick():
     with st.container(border=True):
         mode = st.radio(
             "Select who to check:",
-            ["Pending only", "All students", "First N", "Last N", "Range (From – To)", "Specific students"],
+            [
+                "Pending only",
+                "Red / Errors only",
+                "All students",
+                "First N",
+                "Last N",
+                "Range (From – To)",
+                "Specific students",
+            ],
             horizontal=True,
             key="quick_check_mode",
         )
 
         if mode == "Pending only":
             selected_idx = [i for i, r in S.quick.iterrows() if needs_check(r)]
+
+        elif mode == "Red / Errors only":
+            selected_idx = [
+                i for i, r in S.quick.iterrows()
+                if str(r.get("EMGS %", "")).strip().lower() == "error"
+                or "emgs slow" in str(r.get("Status", "")).lower()
+                or "check manually" in str(r.get("Status", "")).lower()
+            ]
 
         elif mode == "First N":
             n = st.number_input("How many from the top?", min_value=1, max_value=total_rows, value=min(5, total_rows), key=f"qf_{total_rows}")
