@@ -8,6 +8,12 @@ import streamlit as st
 BASE_CSS = """<style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
+:root, html, body, .stApp {
+    color-scheme: light !important;
+    background-color: #F8FAFC !important;
+    color: #0F172A !important;
+}
+
 html, body, .stApp, button, input, textarea, [data-testid="stMarkdownContainer"] {
     font-family: 'Inter', sans-serif;
 }
@@ -128,6 +134,11 @@ def apply_styles(is_rail=False, logo_path="emgs_logo.png"):
             max-width: {side_w} !important;
         }} }}
         {logo_css}
+        :root, html, body, .stApp {{
+            color-scheme: light !important;
+            background-color: #F8FAFC !important;
+            color: #0F172A !important;
+        }}
         </style>""",
         unsafe_allow_html=True,
     )
