@@ -1,4 +1,4 @@
-"""Login Page using Supabase Auth."""
+"""Login & Sign Up Page using Supabase Auth."""
 import time
 
 import streamlit as st
@@ -49,7 +49,7 @@ def page_auth():
             st.error("Supabase is not configured. Check your secrets.")
             return
 
-        (t_login,) = st.tabs(["🔑 Login"])
+        t_login, t_signup = st.tabs(["🔑 Login", "📝 Sign Up"])
 
         with t_login:
             with st.form("login_form"):
@@ -77,3 +77,46 @@ def page_auth():
                             st.rerun()
                         except Exception as e:
                             st.error(f"Login failed: {str(e)[:120]}")
+
+        with t_signup:
+            with st.form("signup_form", clear_on_submit=True):
+                st.caption("Create a staff account using your Username or Email.")
+                full_name = st.text_input("Full Name", placeholder="e.g. Tasif Ahmed").strip()
+                raw_id = st.text_input("Email or Username", placeholder="e.g. tasif or name@example.com").strip().lower()
+                email = raw_id if "@" in raw_id else f"{raw_id}@inso.local"
+                new_password = st.text_input("Password", type="password", placeholder="Minimum 6 characters")
+                confirm_password = st.text_input("Confirm Password", type="password", placeholder="Re-enter password")
+
+                if st.form_submit_button("Create Account", type="primary", width="stretch"):
+                    if not full_name or not raw_id or not new_password:
+                        st.error("Please fill in all required fields.")
+                    elif new_password != confirm_password:
+                        st.error("Passwords do not match.")
+                    elif len(new_password) < 6:
+                        st.error("Password must be at least 6 characters long.")
+                    else:
+                        try:
+                            res = auth_client().auth.sign_up({
+                                "email": email,
+                                "password": new_password,
+                                "options": {"data": {"full_name": full_name}},
+                            })
+                            user = res.user
+                            if user and res.session:
+                                st.session_state.user = {
+                                    "id": user.id,
+                                    "email": user.email,
+                                    "name": full_name,
+                                }
+                                st.session_state.book = None
+                                st.session_state.page_id = "home"
+                                st.session_state.last_active = time.time()
+                                _save_session_token()
+                                st.success("Account created! Logging you in...")
+                                st.rerun()
+                            elif user:
+                                st.success("🎉 Account created! Please go to the Login tab and sign in.")
+                            else:
+                                st.warning("Could not create account. Please try again.")
+                        except Exception as e:
+                            st.error(f"Sign up failed: {str(e)[:120]}")
