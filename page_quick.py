@@ -184,10 +184,11 @@ def page_quick():
             st.rerun()
         if a.button(btn_label, type="primary", width="stretch", disabled=len(selected_idx) == 0):
             before = S.quick.copy()
+            st.subheader("3. Live Results")
             live = st.empty()
             if run_checks(S.quick, selected_idx, live_slot=live):
                 S.quick_log = _compute_changelog(before, S.quick)
-            live.empty()
+            st.rerun()
 
     st.subheader("3. Review and export")
     if S.get("quick_log"):
