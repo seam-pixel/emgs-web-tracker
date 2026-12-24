@@ -686,7 +686,7 @@ def scrape(driver, passport, nationality):
                   date=latest[0].strftime("%d/%m/%Y") if latest else "", history=history)
 
 
-@st.cache_data(ttl=14400, show_spinner=False, max_entries=5000)
+@st.cache_data(ttl=900, show_spinner=False, max_entries=5000)  # 15 minutes cache
 def _cached_success_check(passport: str, nationality: str):
     """Cache valid results for 4 hours (up to 5,000 passports) across all users."""
     res = _scrape_via_http(passport, nationality)
