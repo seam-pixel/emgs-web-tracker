@@ -1,12 +1,88 @@
 """Page 1: Quick Check (Smart auto-detect paste, auto-mapping file upload & selective check)."""
+import re
 import pandas as pd
 import streamlit as st
 
 from core import (
-    COLS, clean, fail,
-    needs_check, run_checks, show_kpis, show_results, upload_picker,
+    COLS, COUNTRIES, NATIONS, clean, fail, nation,
+    needs_check, pkey, run_checks, show_kpis, show_results, upload_picker,
 )
-from page_sheets import _compute_changelog, _format_whatsapp_report, _get_urgent_df, smart_parse_line
+from page_sheets import _compute_changelog, _format_whatsapp_report, _get_urgent_df
+
+
+def smart_parse_paste(raw_text: str):
+    """Parse pasted lines from Google Sheets / Excel / plain text in any column order."""
+    country_lookup = {c.casefold(): c for c in COUNTRIES}
+    for k, v in NATIONS.items():
+        country_lookup[k.casefold()] = v
+    country_lookup.update({
+        "korea": "Korea, Republic of",
+        "south korea": "Korea, Republic of",
+        "bgd": "Bangladesh",
+        "ksa": "Saudi Arabia",
+        "saudi": "Saudi Arabia",
+        "iran": "Iran, Islamic Republic of",
+        "vietnam": "Viet Nam",
+        "russia": "Russian Federation",
+        "uae": "United Arab Emirates",
+        "ehthiopia": "Ethiopia",  # common typo tolerance
+    })
+    country_keys = sorted(country_lookup.keys(), key=len, reverse=True)
+
+    date_rx = re.compile(r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})\b")
+    passport_rx = re.compile(r"\b(?=[A-Z0-9]*\d)[A-Z0-9]{6,12}\b")
+
+    valid_rows = []
+    skipped = 0
+
+    for line in raw_text.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        clean_line = re.sub(r"[\t,]+", "  ", raw)
+
+        # 1. Extract Visa Expiry Date (optional)
+        visa_exp = ""
+        dm = date_rx.search(clean_line)
+        if dm:
+            visa_exp = dm.group(1).strip()
+            clean_line = clean_line[:dm.start()] + " " + clean_line[dm.end():]
+        clean_line = re.sub(r"\(\d+\)", " ", clean_line)
+
+        # 2. Extract Nationality
+        found_nat = ""
+        low = clean_line.casefold()
+        for ck in country_keys:
+            hit = re.search(rf"(?<!\w){re.escape(ck)}(?!\w)", low)
+            if hit:
+                found_nat = country_lookup[ck]
+                clean_line = clean_line[:hit.start()] + " " + clean_line[hit.end():]
+                break
+
+        # 3. Extract Passport Number (6-12 chars with at least 1 digit, ignores pure years)
+        found_pass = ""
+        for pm in passport_rx.finditer(clean_line.upper()):
+            cand = pm.group(0)
+            if cand.isdigit() and len(cand) == 4:
+                continue
+            found_pass = pkey(cand)
+            name_part = clean_line[:pm.start()].strip(" -|,\t")
+            break
+        else:
+            name_part = ""
+
+        if found_pass and found_nat:
+            valid_rows.append({
+                "Student Name": re.sub(r"\s+", " ", name_part).title(),
+                "Passport No": found_pass,
+                "Nationality": nation(found_nat),
+                "VISA EXP": visa_exp,
+            })
+        else:
+            skipped += 1
+
+    return valid_rows, skipped
+
 
 def add_quick(new):
     S = st.session_state
@@ -42,22 +118,14 @@ def page_quick():
                 height=140,
             )
             if st.form_submit_button("Add pasted students", type="primary"):
-                rows, bad = [], []
-                for number, line in enumerate(raw.splitlines(), 1):
-                    if not line.strip():
-                        continue
-                    parsed = smart_parse_line(line)
-                    if parsed == "HEADER":
-                        continue
-                    if parsed:
-                        rows.append(parsed)
-                    else:
-                        bad.append(str(number))
-                if rows:
-                    add_quick(pd.DataFrame(rows))
-                if bad:
+                valid_rows, skipped = smart_parse_paste(raw)
+                if valid_rows:
+                    add_quick(pd.DataFrame(valid_rows))
+                    if skipped:
+                        st.warning(f"Added {len(valid_rows)} student(s). Skipped {skipped} incomplete line(s).")
+                else:
                     st.error(
-                        f"Skipped incomplete lines: {', '.join(bad)}. "
+                        f"Skipped incomplete lines: {skipped}. "
                         "Make sure each line includes a Passport No and a valid Nationality."
                     )
 
