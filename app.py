@@ -31,12 +31,19 @@ def _clear_cookies(cookie_manager):
 
 
 def _restore_session(S, cookie_manager):
-    """Restore login from browser cookies (survives refresh/back) with a 30-minute idle timeout."""
+    """Restore login from browser cookies (waits for CookieManager to load on refresh)."""
     st.query_params.pop("token", None)
     now = time.time()
 
-    # 1. If server session is empty (e.g., after Refresh or Back), try restoring from cookie
+    # 1. If server session is empty (e.g., after Refresh or Back), wait once for cookies to load
     if not S.get("user"):
+        all_cookies = cookie_manager.get_all()
+        if not S.get("_cookies_checked"):
+            S._cookies_checked = True
+            if not all_cookies:
+                time.sleep(0.4)
+                st.rerun()
+
         uid = cookie_manager.get("inso_user_id")
         last_active_str = cookie_manager.get("inso_last_active")
         if uid and last_active_str:
@@ -169,7 +176,7 @@ def main():
             _clear_cookies(cookie_manager)
             S.clear()
             st.query_params.clear()
-            time.sleep(0.2)
+            time.sleep(0.5)
             st.rerun()
 
     # Show flash message if any
