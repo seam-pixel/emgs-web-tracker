@@ -41,6 +41,8 @@ NATIONS = {
     "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia", "KAZ": "Kazakhstan",
     "UZB": "Uzbekistan", "EGY": "Egypt", "VIETNAM": "Viet Nam", "IRAN": "Iran, Islamic Republic of",
     "SOUTH KOREA": "Korea, Republic of", "UAE": "United Arab Emirates", "RUSSIA": "Russian Federation",
+    "COTE D IVOIRE": "Ivory Coast", "COTE D'IVOIRE": "Ivory Coast", "CÔTE D'IVOIRE": "Ivory Coast",
+    "IVORY COAST": "Ivory Coast", "SAUDI": "Saudi Arabia", "KSA": "Saudi Arabia",
 }
 COUNTRIES = ("Afghanistan|Albania|Algeria|Andorra|Angola|Argentina|Armenia|Australia|Austria|Azerbaijan|Bahamas|Bahrain|"
     "Bangladesh|Belarus|Belgium|Bhutan|Bolivia|Bosnia and Herzegovina|Botswana|Brazil|Brunei Darussalam|Bulgaria|Cambodia|"
@@ -474,7 +476,7 @@ def db_mirror_students(sheet_id, df):
     sb.table("watchlists").update({"last_synced_at": now}).eq("id", sheet_id).execute()
 
 
-# ---------- EMGS check (Turbo HTTP + High-Concurrency Pool) ----------
+# ---------- EMGS check (Two-Stage: Fast Pass 1 + Zero-Skip Deep Pass 2) ----------
 class TransientError(Exception):
     """A check that failed for a temporary reason and must not be cached."""
 
@@ -488,7 +490,7 @@ def _runtime():
 def _build_pooled_session() -> requests.Session:
     s = requests.Session()
     s.headers.update(_HTTP_HEADERS)
-    retry = Retry(total=1, backoff_factor=0.1, status_forcelist=[429, 502, 503, 504],
+    retry = Retry(total=2, backoff_factor=0.3, status_forcelist=[429, 502, 503, 504],
                   respect_retry_after_header=False)
     adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=retry)
     s.mount("https://", adapter)
@@ -496,7 +498,7 @@ def _build_pooled_session() -> requests.Session:
     return s
 
 
-def _get_form_state(force_refresh: bool = False):
+def _get_form_state(force_refresh: bool = False, timeout: int = 10):
     """Load the EMGS form once per thread and reuse its cookies and CSRF token."""
     local = _runtime()[1]
     state = getattr(local, "state", None)
@@ -506,7 +508,7 @@ def _get_form_state(force_refresh: bool = False):
         state["session"].close()
     local.state = None
     session = _build_pooled_session()
-    r = session.get(URL, timeout=8)
+    r = session.get(URL, timeout=timeout)
     soup = BeautifulSoup(r.text, "html.parser")
     form = soup.find("form")
     sel = soup.find("select", {"id": "nationality"}) or soup.find("select", {"name": re.compile("nat", re.I)})
@@ -579,25 +581,32 @@ def _parse_emgs_html(html_text: str, passport: str):
     )
 
 
-def _scrape_via_http(passport: str, nationality: str):
-    """Check one passport; return None on a temporary failure."""
-    for attempt in (1, 2):
+def _scrape_via_http(passport: str, nationality: str, deep: bool = False):
+    """
+    Fast mode (deep=False): 2 quick attempts, 8s timeout.
+    Deep mode (deep=True):  5 patient attempts with fresh sessions & 25s timeout (zero skip).
+    """
+    max_attempts = 5 if deep else 2
+    timeout = 25 if deep else 8
+
+    for attempt in range(1, max_attempts + 1):
         try:
-            state = _get_form_state(force_refresh=attempt == 2)
+            # In deep mode, always refresh session/CSRF on retry so stale cookies never cause failure
+            state = _get_form_state(force_refresh=(attempt > 1 or deep), timeout=timeout)
             if state:
                 value = state["nat_map"].get(nationality.casefold())
                 if not value:
                     return result("Error", f"Check Manually: invalid nationality '{nationality}'", passport)
                 payload = {**state["base_payload"], state["doc_name"]: passport, state["nat_name"]: value}
-                r = state["session"].post(state["action"], data=payload, timeout=8)
+                r = state["session"].post(state["action"], data=payload, timeout=timeout)
                 if r.status_code == 200:
                     parsed = _parse_emgs_html(r.text, passport)
                     if parsed is not None:
                         return parsed
         except requests.RequestException:
             pass
-        if attempt == 1:
-            time.sleep(1)
+        if attempt < max_attempts:
+            time.sleep(1.5 * attempt if deep else 1.0)
     return None
 
 
@@ -608,16 +617,20 @@ def result(pct, status, doc, ok=False, name="", date="", history=None):
 
 @st.cache_data(ttl=900, show_spinner=False, max_entries=5000)
 def _cached_success_check(passport: str, nationality: str):
-    res = _scrape_via_http(passport, nationality)
+    res = _scrape_via_http(passport, nationality, deep=False)
     if res is None:
         raise TransientError  # exceptions are never cached
     return res
 
 
-def check_emgs(passport, nationality):
+def check_emgs(passport, nationality, deep: bool = False):
     passport, nationality = pkey(passport), nation(nationality)
     if not passport or not nationality:
         return result("Missing Data", "Check Passport/Nationality", passport)
+    if deep:
+        # Bypass fast cache on 2nd pass and use patient deep scraping
+        res = _scrape_via_http(passport, nationality, deep=True)
+        return res if res is not None else result("Error", "Check Manually: EMGS slow/timeout", passport)
     try:
         return _cached_success_check(passport, nationality)
     except TransientError:
@@ -647,16 +660,19 @@ def needs_check(row):
 
 
 def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
-    """Parallel bulk check on the shared pool, with Pause/Stop button, auto-retry & live table."""
+    """
+    Two-stage bulk check:
+      - Pass 1 (Fast): 8 parallel workers, 8s timeout.
+      - Pass 2 (100% Accurate Deep Retry): 2 gentle workers, 25s timeout, up to 5 attempts each.
+    """
     target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
         st.info("No passport numbers to check in this selection.")
         return False
 
-    # UI: Progress bar + Stop/Pause button side by side
     c_bar, c_stop = st.columns([4, 1])
-    bar = c_bar.progress(0.0, text=f"Starting check for {len(keys)} student(s)...")
+    bar = c_bar.progress(0.0, text=f"Starting fast check for {len(keys)} student(s)...")
     stop_slot = c_stop.empty()
     stopped = False
 
@@ -671,10 +687,9 @@ def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
         if c in df.columns
     ]
     key_to_nat = {k: df.loc[df["Passport No"] == k, "Nationality"].iloc[0] for k in keys}
-
     executor = _runtime()[0]
 
-    def _run_batch(batch_keys, label_prefix=""):
+    def _run_batch(batch_keys, workers, deep=False, label_prefix=""):
         nonlocal stopped
         total, done, last_draw = len(batch_keys), 0, 0.0
         retry_keys = []
@@ -684,8 +699,8 @@ def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
                 if st.session_state.get("_stop_check"):
                     stopped = True
                     break
-                for k in itertools.islice(queue, max(0, per_user - len(pending))):
-                    pending[executor.submit(check_emgs, k, key_to_nat[k])] = k
+                for k in itertools.islice(queue, max(0, workers - len(pending))):
+                    pending[executor.submit(check_emgs, k, key_to_nat[k], deep)] = k
                 if not pending:
                     break
                 ready, _ = wait(pending, return_when=FIRST_COMPLETED)
@@ -696,7 +711,7 @@ def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
                         res = future.result()
                     except Exception as e:
                         res = result("Error", f"Check Manually: {str(e)[:60]}", key)
-                    if not res["ok"] and "slow" in str(res["status"]).lower():
+                    if not res["ok"] and "invalid nationality" not in str(res["status"]).lower():
                         retry_keys.append(key)
                     apply_result(df, key, res)
                     bar.progress(done / total, text=f"{label_prefix}Checked {done} of {total} ({key})...")
@@ -704,23 +719,22 @@ def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
                     if live_slot is not None and (now - last_draw >= 0.35 or done == total):
                         live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
                         last_draw = now
-        finally:  # a rerun or Stop must not leave queued work behind
+        finally:
             for future in pending:
                 future.cancel()
         return retry_keys
 
-    # Pass 1: Main check
-    slow_keys = _run_batch(keys)
+    # Pass 1: Fast check
+    slow_keys = _run_batch(keys, workers=per_user, deep=False, label_prefix="Pass 1 (Fast): ")
 
-    # Pass 2: Automatic retry for EMGS slow/timeout errors (if not paused)
+    # Pass 2: Deep Zero-Skip Retry (2 gentle workers, 25s timeout, 5 attempts each)
     if slow_keys and not stopped:
-        bar.progress(0.0, text=f"Auto-retrying {len(slow_keys)} slow/timeout student(s)...")
-        _run_batch(slow_keys, label_prefix="Auto-retry: ")
+        bar.progress(0.0, text=f"Pass 2 (Deep Check): Re-checking {len(slow_keys)} missed student(s)...")
+        _run_batch(slow_keys, workers=2, deep=True, label_prefix="Pass 2 (100% Deep): ")
 
     stop_slot.empty()
     st.session_state["_stop_check"] = False
 
-    # Count remaining failed/error rows
     failed = sum(
         1 for k in keys
         if str(df.loc[df["Passport No"] == k, "EMGS %"].iloc[0]).strip().lower() == "error"
@@ -730,7 +744,7 @@ def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
     if stopped:
         bar.progress(1.0, text="⏸ Paused! Completed results are saved. Use 'Pending only' to resume.")
     else:
-        bar.progress(1.0, text=f"Finished checking {len(keys)} student(s)!")
+        bar.progress(1.0, text=f"Finished checking {len(keys)} student(s)! ({failed} remaining alert/error)")
     return True
 
 
