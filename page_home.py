@@ -1,4 +1,6 @@
 """Page 0: INSO EMGS Tracker Official Home Page (with smooth CSS animations)."""
+import html
+
 import streamlit as st
 from style import img_to_base64
 
@@ -117,8 +119,8 @@ def page_home():
     )
 
     # Animated Hero / Header Card
-    user_name = st.session_state.get("user", {}).get("name", "")
-    welcome_line = f"Welcome back, <strong>{user_name}</strong> · " if user_name else ""
+    user_name = (st.session_state.get("user") or {}).get("name", "")
+    welcome_line = f"Welcome back, <strong>{html.escape(str(user_name))}</strong> · " if user_name else ""
 
     st.html(
         f"""
