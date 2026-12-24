@@ -155,14 +155,14 @@ def page_admin():
         if st.button("🔄 Refresh Stats", type="primary"):
             st.rerun()
 
-        # Server RAM & CPU
+        # Server RAM & App CPU
         vm = psutil.virtual_memory()
         proc = psutil.Process()
         app_ram_mb = proc.memory_info().rss / (1024 * 1024)
         total_ram_gb = vm.total / (1024 ** 3)
         used_ram_gb = vm.used / (1024 ** 3)
         app_ram_pct = min(round((app_ram_mb / 1024.0) * 100, 1), 100.0)  # vs 1 GB app budget
-        app_cpu_pct = proc.cpu_percent(interval=0.2)
+        app_cpu_pct = min(proc.cpu_percent(interval=0.2), 100.0)
 
         def donut_card(title, pct, center_text, sub_text):
             color = "#16A34A" if pct < 60 else ("#F59E0B" if pct < 85 else "#DC2626")
@@ -211,7 +211,7 @@ def page_admin():
             )
         with c3:
             st.markdown(
-                donut_card("⚡ CPU Usage", cpu_pct, f"{cpu_pct:.1f}%", "Server processor load"),
+                donut_card("⚡ App CPU Usage", app_cpu_pct, f"{app_cpu_pct:.1f}%", "Your app processor load"),
                 unsafe_allow_html=True,
             )
 
