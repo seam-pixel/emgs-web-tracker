@@ -2,7 +2,6 @@ streamlit>=1.50
 pandas>=2.1
 openpyxl
 requests
-selenium
 supabase
 gspread>=6
 google-auth
