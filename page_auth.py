@@ -20,8 +20,7 @@ def _save_session_token(user_dict, cookie_manager):
     cookie_manager.set("inso_last_active", str(now), max_age=INACTIVITY_LIMIT, key="set_active")
 
 
-def page_auth():
-    cookie_manager = stx.CookieManager(key="inso_cookie_mgr")
+def page_auth(cookie_manager):
 
     ugm_b64 = img_to_base64("ugm_logo.png")
     inso_b64 = img_to_base64("inso_logo.png")
