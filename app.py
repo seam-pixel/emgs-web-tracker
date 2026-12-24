@@ -1,5 +1,9 @@
 """EMGS Visa Tracker: Main entry point & navigation."""
+import html
+import secrets
 import time
+from datetime import datetime, timedelta, timezone
+
 import pandas as pd
 import streamlit as st
 
@@ -18,42 +22,51 @@ SESSION_TIMEOUT = 30 * 60  # 30 minutes in seconds
 
 
 def _restore_session(S):
-    """Restore user session on page refresh if within 30 min of last activity."""
+    """Restore user session securely via random Supabase token (30-min sliding timeout)."""
+    now = datetime.now(timezone.utc)
+    sb = get_supabase()
+
+    # 1. Active session already in memory
     if S.get("user"):
         last = S.get("last_active", 0)
         if last and (time.time() - last > SESSION_TIMEOUT):
+            token = st.query_params.get("token")
+            if token and sb:
+                try:
+                    sb.table("user_sessions").delete().eq("token", token).execute()
+                except Exception:
+                    pass
             S.user = None
-            st.query_params.pop("sid", None)
-            st.query_params.pop("ts", None)
+            st.query_params.pop("token", None)
             return False
         S.last_active = time.time()
-        st.query_params["ts"] = str(int(S.last_active))
         return True
 
-    # Try restoring from URL query params after refresh
-    sid = st.query_params.get("sid")
-    ts = st.query_params.get("ts")
-    if sid and ts:
+    # 2. Restore from URL random token after page refresh
+    token = st.query_params.get("token")
+    if token and sb:
         try:
-            if time.time() - int(ts) <= SESSION_TIMEOUT:
-                sb = get_supabase()
-                if sb:
-                    res = sb.rpc("get_all_users").execute()
-                    match = next((r for r in (res.data or []) if str(r["user_id"]) == str(sid)), None)
-                    if match:
-                        S.user = {
-                            "id": match["user_id"],
-                            "email": match["email"],
-                            "name": match["full_name"] or match["email"].split("@")[0],
-                        }
-                        S.last_active = time.time()
-                        st.query_params["ts"] = str(int(S.last_active))
-                        return True
+            res = sb.table("user_sessions").select("*").eq("token", token).limit(1).execute()
+            if res.data:
+                row = res.data[0]
+                exp = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+                if exp > now:
+                    S.user = {
+                        "id": row["user_id"],
+                        "email": row["email"],
+                        "name": row["full_name"] or row["email"].split("@")[0],
+                    }
+                    S.last_active = time.time()
+                    # Slide expiry forward by another 30 minutes on activity
+                    new_exp = (now + timedelta(seconds=SESSION_TIMEOUT)).isoformat()
+                    sb.table("user_sessions").update({"expires_at": new_exp}).eq("token", token).execute()
+                    return True
+                else:
+                    sb.table("user_sessions").delete().eq("token", token).execute()
         except Exception:
             pass
-    # Expired or invalid -> clean up
-    st.query_params.pop("sid", None)
-    st.query_params.pop("ts", None)
+
+    st.query_params.pop("token", None)
     return False
 
 
@@ -67,7 +80,7 @@ def main():
 
     has_logo = apply_styles(is_rail=S.rail, logo_path="emgs_logo.png")
 
-    # Login check with 30-min persistent session
+    # Login check with secure 30-min persistent session
     if not _restore_session(S):
         page_auth()
         return
@@ -88,7 +101,6 @@ def main():
         ("sheets", "📊", "My Google Sheets", page_sheets),
         ("single", "" if has_logo else "🛂", "Single Passport Check", page_single),
     ]
-    # Always open Home page by default
     S.setdefault("page_id", "home")
 
     with st.sidebar:
@@ -135,12 +147,19 @@ def main():
                   width="stretch", help="About", on_click=S.update, kwargs={"page_id": "about"})
 
         if not S.rail:
+            safe_name = html.escape(str(S.user.get("name", "User")))
             st.markdown(
                 f'<div style="font-size:0.82rem;color:#475569;margin:8px 0 6px 0;text-align:center;">'
-                f'👤 <strong>{S.user["name"]}</strong></div>',
+                f'👤 <strong>{safe_name}</strong></div>',
                 unsafe_allow_html=True,
             )
         if st.button("🚪" if S.rail else "🚪  Logout", key="btn_logout", width="stretch", help="Logout"):
+            token = st.query_params.get("token")
+            if token and get_supabase():
+                try:
+                    get_supabase().table("user_sessions").delete().eq("token", token).execute()
+                except Exception:
+                    pass
             S.user = None
             S.book = None
             S.pop("picker", None)
