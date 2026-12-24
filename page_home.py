@@ -186,4 +186,3 @@ def page_home():
             if st.button("Check Single Passport →", key="home_single", width="stretch"):
                 st.session_state.page_id = "single"
                 st.rerun()
-```[cite: 7, 16]
