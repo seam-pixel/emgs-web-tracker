@@ -455,13 +455,14 @@ def db_mirror_students(sheet_id, df):
     sb.table("watchlists").update({"last_synced_at": now}).eq("id", sheet_id).execute()
 
 
-# ---------- EMGS check (Turbo HTTP + Pooled Session + Selenium Fallback) ----------
+# ---------- EMGS check (Turbo HTTP + High-Concurrency Pool + Selenium Fallback) ----------
 def _build_pooled_session() -> requests.Session:
-    """Create a lightweight reusable session with connection pooling & auto-retry."""
+    """Create a high-concurrency reusable session with connection pooling & auto-retry."""
     s = requests.Session()
     s.headers.update(_HTTP_HEADERS)
-    retry = Retry(total=2, backoff_factor=0.3, status_forcelist=[429, 500, 502, 503, 504])
-    adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=retry)
+    retry = Retry(total=2, backoff_factor=0.2, status_forcelist=[429, 500, 502, 503, 504])
+    # Scaled for 15-25 concurrent users without blocking or memory spikes
+    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=retry)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s
@@ -685,9 +686,9 @@ def scrape(driver, passport, nationality):
                   date=latest[0].strftime("%d/%m/%Y") if latest else "", history=history)
 
 
-@st.cache_data(ttl=10800, show_spinner=False)
+@st.cache_data(ttl=14400, show_spinner=False, max_entries=5000)
 def _cached_success_check(passport: str, nationality: str):
-    """Cache valid results for 3 hours across all users to avoid duplicate EMGS hits."""
+    """Cache valid results for 4 hours (up to 5,000 passports) across all users."""
     res = _scrape_via_http(passport, nationality)
     if res is not None:
         return res
@@ -729,15 +730,15 @@ def needs_check(row):
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
-def run_checks(df, rows=None, live_slot=None, max_workers: int = 8):
-    """Turbo parallel bulk checker with low UI overhead and zero Chrome RAM spikes."""
+def run_checks(df, rows=None, live_slot=None, max_workers: int = 12):
+    """High-speed parallel bulk checker optimized for 15-25 concurrent users."""
     target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
         st.info("No passport numbers to check in this selection.")
         return False
 
-    bar = st.progress(0.0, text=f"Starting turbo parallel check for {len(keys)} student(s)...")
+    bar = st.progress(0.0, text=f"Starting turbo check for {len(keys)} student(s)...")
     display_cols = [
         c for c in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"]
         if c in df.columns
@@ -745,9 +746,9 @@ def run_checks(df, rows=None, live_slot=None, max_workers: int = 8):
     key_to_nat = {k: df.loc[df["Passport No"] == k, "Nationality"].iloc[0] for k in keys}
 
     done = 0
-    ui_step = 10 if len(keys) >= 20 else 5
+    workers = min(max_workers, len(keys))
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(keys))) as executor:
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(check_emgs, k, key_to_nat[k]): k for k in keys}
         for future in as_completed(futures):
             key = futures[future]
@@ -757,9 +758,11 @@ def run_checks(df, rows=None, live_slot=None, max_workers: int = 8):
             except Exception as e:
                 res = result("Error", f"Check Manually: {str(e)[:60]}", key)
             apply_result(df, key, res)
+            # Lightweight progress update only (avoids slow mid-run dataframe redraws)
             bar.progress(done / len(keys), text=f"Checked {done} of {len(keys)} ({key})...")
-            if live_slot is not None and (done % ui_step == 0 or done == len(keys)):
-                live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
+
+    if live_slot is not None:
+        live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
 
     bar.progress(1.0, text=f"Finished checking {len(keys)} student(s)!")
     return True
