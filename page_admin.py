@@ -162,7 +162,7 @@ def page_admin():
         total_ram_gb = vm.total / (1024 ** 3)
         used_ram_gb = vm.used / (1024 ** 3)
         app_ram_pct = min(round((app_ram_mb / 1024.0) * 100, 1), 100.0)  # vs 1 GB app budget
-        cpu_pct = psutil.cpu_percent(interval=0.2)
+        app_cpu_pct = proc.cpu_percent(interval=0.2)
 
         def donut_card(title, pct, center_text, sub_text):
             color = "#16A34A" if pct < 60 else ("#F59E0B" if pct < 85 else "#DC2626")
