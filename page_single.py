@@ -13,13 +13,11 @@ def _parse_single_line(line: str):
     if not text:
         return None, None
 
-    # 1. Country detection (match against COUNTRIES list, longest name first)
-    found_country = None
+    # 1. Country detection: the last match wins, so a name like "Jordan" is not taken as the country
     upper_text = text.upper()
-    for c in sorted(COUNTRIES, key=len, reverse=True):
-        if re.search(r'\b' + re.escape(c.upper()) + r'\b', upper_text):
-            found_country = c
-            break
+    hits = [(m.end(), len(c), c) for c in COUNTRIES
+            for m in re.finditer(r"\b" + re.escape(c.upper()) + r"\b", upper_text)]
+    found_country = max(hits)[2] if hits else None
 
     # 2. Passport detection (alphanumeric token with at least 1 letter and 4+ digits)
     found_passport = None
