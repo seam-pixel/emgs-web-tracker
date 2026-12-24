@@ -647,14 +647,25 @@ def needs_check(row):
 
 
 def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
-    """Parallel bulk check on the shared pool, with a live table."""
+    """Parallel bulk check on the shared pool, with Pause/Stop button, auto-retry & live table."""
     target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
         st.info("No passport numbers to check in this selection.")
         return False
 
-    bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)...")
+    # UI: Progress bar + Stop/Pause button side by side
+    c_bar, c_stop = st.columns([4, 1])
+    bar = c_bar.progress(0.0, text=f"Starting check for {len(keys)} student(s)...")
+    stop_slot = c_stop.empty()
+    stopped = False
+
+    def _on_stop():
+        st.session_state["_stop_check"] = True
+
+    st.session_state["_stop_check"] = False
+    stop_slot.button("⏸ Pause / Stop", key="emgs_stop_btn", on_click=_on_stop, width="stretch")
+
     display_cols = [
         c for c in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"]
         if c in df.columns
@@ -662,35 +673,64 @@ def run_checks(df, rows=None, live_slot=None, per_user: int = 8):
     key_to_nat = {k: df.loc[df["Passport No"] == k, "Nationality"].iloc[0] for k in keys}
 
     executor = _runtime()[0]
-    total, done, failed, last_draw = len(keys), 0, 0, 0.0
-    queue, pending = iter(keys), {}
-    try:
-        while True:
-            for k in itertools.islice(queue, per_user - len(pending)):
-                pending[executor.submit(check_emgs, k, key_to_nat[k])] = k
-            if not pending:
-                break
-            ready, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in ready:
-                key = pending.pop(future)
-                done += 1
-                try:
-                    res = future.result()
-                except Exception as e:
-                    res = result("Error", f"Check Manually: {str(e)[:60]}", key)
-                failed += not res["ok"]
-                apply_result(df, key, res)
-                bar.progress(done / total, text=f"Checked {done} of {total} ({key})...")
-                now = time.monotonic()
-                if live_slot is not None and (now - last_draw >= 0.35 or done == total):
-                    live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
-                    last_draw = now
-    finally:  # a rerun or Stop must not leave queued work behind
-        for future in pending:
-            future.cancel()
+
+    def _run_batch(batch_keys, label_prefix=""):
+        nonlocal stopped
+        total, done, last_draw = len(batch_keys), 0, 0.0
+        retry_keys = []
+        queue, pending = iter(batch_keys), {}
+        try:
+            while True:
+                if st.session_state.get("_stop_check"):
+                    stopped = True
+                    break
+                for k in itertools.islice(queue, max(0, per_user - len(pending))):
+                    pending[executor.submit(check_emgs, k, key_to_nat[k])] = k
+                if not pending:
+                    break
+                ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in ready:
+                    key = pending.pop(future)
+                    done += 1
+                    try:
+                        res = future.result()
+                    except Exception as e:
+                        res = result("Error", f"Check Manually: {str(e)[:60]}", key)
+                    if not res["ok"] and "slow" in str(res["status"]).lower():
+                        retry_keys.append(key)
+                    apply_result(df, key, res)
+                    bar.progress(done / total, text=f"{label_prefix}Checked {done} of {total} ({key})...")
+                    now = time.monotonic()
+                    if live_slot is not None and (now - last_draw >= 0.35 or done == total):
+                        live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
+                        last_draw = now
+        finally:  # a rerun or Stop must not leave queued work behind
+            for future in pending:
+                future.cancel()
+        return retry_keys
+
+    # Pass 1: Main check
+    slow_keys = _run_batch(keys)
+
+    # Pass 2: Automatic retry for EMGS slow/timeout errors (if not paused)
+    if slow_keys and not stopped:
+        bar.progress(0.0, text=f"Auto-retrying {len(slow_keys)} slow/timeout student(s)...")
+        _run_batch(slow_keys, label_prefix="Auto-retry: ")
+
+    stop_slot.empty()
+    st.session_state["_stop_check"] = False
+
+    # Count remaining failed/error rows
+    failed = sum(
+        1 for k in keys
+        if str(df.loc[df["Passport No"] == k, "EMGS %"].iloc[0]).strip().lower() == "error"
+    )
     st.session_state["check_failed"] = failed
 
-    bar.progress(1.0, text=f"Finished checking {total} student(s)!")
+    if stopped:
+        bar.progress(1.0, text="⏸ Paused! Completed results are saved. Use 'Pending only' to resume.")
+    else:
+        bar.progress(1.0, text=f"Finished checking {len(keys)} student(s)!")
     return True
 
 
