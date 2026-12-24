@@ -1,5 +1,5 @@
-"""Core logic for EMGS Visa Tracker: Supabase, Google Sheets, Turbo HTTP/Selenium & Data helpers."""
-import hashlib, io, json, os, re, shutil, threading
+"""Core logic for EMGS Visa Tracker: Supabase, Google Sheets, Turbo HTTP & Data helpers."""
+import hashlib, io, json, os, re, shutil, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -455,13 +455,12 @@ def db_mirror_students(sheet_id, df):
     sb.table("watchlists").update({"last_synced_at": now}).eq("id", sheet_id).execute()
 
 
-# ---------- EMGS check (Turbo HTTP + High-Concurrency Pool + Selenium Fallback) ----------
+# ---------- EMGS check (Turbo HTTP + High-Concurrency Pool) ----------
 def _build_pooled_session() -> requests.Session:
-    """Create a high-concurrency reusable session with connection pooling & auto-retry."""
+    """Create a high-concurrency reusable session with connection pooling & quick retry."""
     s = requests.Session()
     s.headers.update(_HTTP_HEADERS)
-    retry = Retry(total=2, backoff_factor=0.2, status_forcelist=[429, 500, 502, 503, 504])
-    # Scaled for 15-25 concurrent users without blocking or memory spikes
+    retry = Retry(total=1, backoff_factor=0.1, status_forcelist=[429, 502, 503, 504])
     adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=retry)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
@@ -475,7 +474,7 @@ def _get_form_state(force_refresh: bool = False):
             return _FORM_STATE
 
         session = _build_pooled_session()
-        r1 = session.get(URL, timeout=15)
+        r1 = session.get(URL, timeout=10)
         if r1.status_code != 200:
             return None
 
@@ -579,7 +578,7 @@ def _scrape_via_http(passport: str, nationality: str):
             payload[state["doc_name"]] = passport
             payload[state["nat_name"]] = nat_value
 
-            r2 = state["session"].post(state["action"], data=payload, timeout=18)
+            r2 = state["session"].post(state["action"], data=payload, timeout=8)
             if r2.status_code != 200:
                 continue
 
@@ -688,19 +687,15 @@ def scrape(driver, passport, nationality):
 
 @st.cache_data(ttl=900, show_spinner=False, max_entries=5000)  # 15 minutes cache
 def _cached_success_check(passport: str, nationality: str):
-    """Cache valid results for 4 hours (up to 5,000 passports) across all users."""
+    """Fast HTTP check with quick retry; skips heavy Selenium during bulk runs."""
     res = _scrape_via_http(passport, nationality)
     if res is not None:
         return res
-    with browser_lock():
-        for attempt in (1, 2):
-            try:
-                return scrape(get_driver(), passport, nationality)
-            except Exception as e:
-                reason = "EMGS site timed out" if isinstance(e, TimeoutException) else str(e)[:60]
-                if attempt == 2:
-                    return result("Error", f"Check Manually: {reason}", passport)
-                reset_driver()
+    # Quick second HTTP try instead of waiting 15s for Chrome/Selenium
+    res = _scrape_via_http(passport, nationality)
+    if res is not None:
+        return res
+    return result("Error", "Check Manually: EMGS slow/timeout", passport)
 
 
 def check_emgs(passport, nationality):
@@ -730,8 +725,8 @@ def needs_check(row):
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
-def run_checks(df, rows=None, live_slot=None, max_workers: int = 12):
-    """High-speed parallel bulk checker optimized for 15-25 concurrent users."""
+def run_checks(df, rows=None, live_slot=None, max_workers: int = 24, chunk_size: int = 50):
+    """High-speed parallel bulk checker with safe chunking & smooth live table updates."""
     target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
@@ -746,25 +741,35 @@ def run_checks(df, rows=None, live_slot=None, max_workers: int = 12):
     key_to_nat = {k: df.loc[df["Passport No"] == k, "Nationality"].iloc[0] for k in keys}
 
     done = 0
-    workers = min(max_workers, len(keys))
+    last_draw = 0.0
+    total = len(keys)
+    chunks = [keys[i : i + chunk_size] for i in range(0, total, chunk_size)]
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(check_emgs, k, key_to_nat[k]): k for k in keys}
-        for future in as_completed(futures):
-            key = futures[future]
-            done += 1
-            try:
-                res = future.result()
-            except Exception as e:
-                res = result("Error", f"Check Manually: {str(e)[:60]}", key)
-            apply_result(df, key, res)
-            # Lightweight progress update only (avoids slow mid-run dataframe redraws)
-            bar.progress(done / len(keys), text=f"Checked {done} of {len(keys)} ({key})...")
+    for ci, batch in enumerate(chunks):
+        workers = min(max_workers, len(batch))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(check_emgs, k, key_to_nat[k]): k for k in batch}
+            for future in as_completed(futures):
+                key = futures[future]
+                done += 1
+                try:
+                    res = future.result()
+                except Exception as e:
+                    res = result("Error", f"Check Manually: {str(e)[:60]}", key)
+                apply_result(df, key, res)
+                bar.progress(done / total, text=f"Checked {done} of {total} ({key})...")
 
-    if live_slot is not None:
-        live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
+                # Smooth live update: redraw table at most every 0.35s so it stays ultra-fast
+                now = time.monotonic()
+                if live_slot is not None and (now - last_draw >= 0.35 or done == total):
+                    live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
+                    last_draw = now
 
-    bar.progress(1.0, text=f"Finished checking {len(keys)} student(s)!")
+        # Tiny cooldown between 50-student batches so EMGS doesn't throttle/block requests
+        if ci < len(chunks) - 1:
+            time.sleep(0.2)
+
+    bar.progress(1.0, text=f"Finished checking {total} student(s)!")
     return True
 
 
