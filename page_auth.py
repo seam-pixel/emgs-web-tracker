@@ -1,27 +1,14 @@
-"""Login & Sign Up Page using Supabase Auth with secure random session tokens."""
-import secrets
+"""Login Page using Supabase Auth."""
 import time
-from datetime import datetime, timedelta, timezone
 
 import streamlit as st
-from core import get_supabase
+from core import auth_client, get_supabase
 from style import img_to_base64
 
 
-def _save_session_token(sb, user, full_name):
-    """Create a cryptographically random 30-min session token in Supabase."""
-    token = secrets.token_urlsafe(32)
-    exp = (datetime.now(timezone.utc) + timedelta(seconds=1800)).isoformat()
-    sb.table("user_sessions").insert({
-        "token": token,
-        "user_id": str(user.id),
-        "email": user.email,
-        "full_name": full_name,
-        "expires_at": exp,
-    }).execute()
-    st.query_params.pop("sid", None)
-    st.query_params.pop("ts", None)
-    st.query_params["token"] = token
+def _save_session_token():
+    """Record when this login was last verified. Nothing is stored in the URL."""
+    st.session_state.verified = time.time()
 
 
 def page_auth():
@@ -58,24 +45,23 @@ def page_auth():
             unsafe_allow_html=True,
         )
 
-        sb = get_supabase()
-        if not sb:
+        if not get_supabase():
             st.error("Supabase is not configured. Check your secrets.")
             return
 
-        t_login, t_signup = st.tabs(["🔑 Login", "📝 Sign Up"])
+        (t_login,) = st.tabs(["🔑 Login"])
 
         with t_login:
             with st.form("login_form"):
                 raw_id = st.text_input("Email or Username", placeholder="e.g. demo1 or name@example.com").strip().lower()
                 email = raw_id if "@" in raw_id else f"{raw_id}@inso.local"
                 password = st.text_input("Password", type="password", placeholder="Enter password")
-                if st.form_submit_button("Login", type="primary", use_container_width=True):
+                if st.form_submit_button("Login", type="primary", width="stretch"):
                     if not raw_id or not password:
                         st.error("Please enter both email/username and password.")
                     else:
                         try:
-                            res = sb.auth.sign_in_with_password({"email": email, "password": password})
+                            res = auth_client().auth.sign_in_with_password({"email": email, "password": password})
                             user = res.user
                             meta = user.user_metadata or {}
                             full_name = meta.get("full_name") or raw_id.split("@")[0]
@@ -87,38 +73,7 @@ def page_auth():
                             st.session_state.book = None
                             st.session_state.page_id = "home"
                             st.session_state.last_active = time.time()
-                            _save_session_token(sb, user, full_name)
+                            _save_session_token()
                             st.rerun()
                         except Exception as e:
                             st.error(f"Login failed: {str(e)[:120]}")
-
-        with t_signup:
-            with st.form("signup_form"):
-                full_name = st.text_input("Full Name", placeholder="e.g. Siam / Nazmul").strip()
-                email_s = st.text_input("Email", placeholder="name@example.com", key="su_email").strip()
-                pass_s = st.text_input("Password (min 6 chars)", type="password", key="su_pass")
-                if st.form_submit_button("Create Account", type="primary", use_container_width=True):
-                    if not full_name or not email_s or len(pass_s) < 6:
-                        st.error("Fill in your name, email, and a password of at least 6 characters.")
-                    else:
-                        try:
-                            res = sb.auth.sign_up({
-                                "email": email_s,
-                                "password": pass_s,
-                                "options": {"data": {"full_name": full_name}},
-                            })
-                            if res.user and res.session:
-                                st.session_state.user = {
-                                    "id": res.user.id,
-                                    "email": res.user.email,
-                                    "name": full_name,
-                                }
-                                st.session_state.book = None
-                                st.session_state.page_id = "home"
-                                st.session_state.last_active = time.time()
-                                _save_session_token(sb, res.user, full_name)
-                                st.rerun()
-                            else:
-                                st.success("Account created! Please check your email to confirm, then Login.")
-                        except Exception as e:
-                            st.error(f"Sign up failed: {str(e)[:120]}")
