@@ -1,17 +1,21 @@
-"""Core logic for EMGS Visa Tracker: Supabase, Google Sheets, Selenium & Data helpers."""
+"""Core logic for EMGS Visa Tracker: Supabase, Google Sheets, Turbo HTTP/Selenium & Data helpers."""
 import hashlib, io, json, os, re, shutil, threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import pandas as pd
 import requests
-import streamlit as st
+from bs4 import BeautifulSoup
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
+from requests.adapters import HTTPAdapter
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
+from urllib3.util.retry import Retry
+import streamlit as st
 
 try:
     from supabase import create_client
@@ -37,9 +41,12 @@ ALIASES = {
     "Status": ["STATUS", "EMGSSTATUS", "APPLICATIONSTATUS"],
     "LAST UPDATE DATE": ["LASTUPDATEDATE", "LASTUPDATE", "UPDATEDATE"],
 }
-NATIONS = {"BGD": "Bangladesh", "CHN": "China", "SYR": "Syria", "PAK": "Pakistan", "IND": "India",
-           "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia", "KAZ": "Kazakhstan",
-           "UZB": "Uzbekistan", "EGY": "Egypt"}
+NATIONS = {
+    "BGD": "Bangladesh", "CHN": "China", "SYR": "Syria", "PAK": "Pakistan", "IND": "India",
+    "NPL": "Nepal", "YEM": "Yemen", "NGA": "Nigeria", "IDN": "Indonesia", "KAZ": "Kazakhstan",
+    "UZB": "Uzbekistan", "EGY": "Egypt", "VIETNAM": "Viet Nam", "IRAN": "Iran, Islamic Republic of",
+    "SOUTH KOREA": "Korea, Republic of", "UAE": "United Arab Emirates", "RUSSIA": "Russian Federation",
+}
 COUNTRIES = ("Afghanistan|Albania|Algeria|Andorra|Angola|Argentina|Armenia|Australia|Austria|Azerbaijan|Bahamas|Bahrain|"
     "Bangladesh|Belarus|Belgium|Bhutan|Bolivia|Bosnia and Herzegovina|Botswana|Brazil|Brunei Darussalam|Bulgaria|Cambodia|"
     "Cameroon|Canada|Chad|Chile|China|Colombia|Congo|Croatia|Cuba|Cyprus|Czech Republic|Denmark|Djibouti|Egypt|Eritrea|"
@@ -53,9 +60,23 @@ COUNTRIES = ("Afghanistan|Albania|Algeria|Andorra|Angola|Argentina|Armenia|Austr
     "Turkey|Turkmenistan|Uganda|Ukraine|United Arab Emirates|United Kingdom|United States|Uzbekistan|Venezuela|Viet Nam|"
     "Yemen|Zambia|Zimbabwe").split("|")
 FILLS = {"Green": "C6EFCE", "Yellow": "FFEB9C", "Red": "FFC7CE", "Pending": "DDEBF7"}
-BADGES = {"✅ Approved": ("#DCFCE7", "#166534"), "🟡 In progress": ("#FEF3C7", "#92400E"),
-          "🟠 Action needed": ("#FFEDD5", "#9A3412"), "🔴 Alert": ("#FEE2E2", "#991B1B"),
-          "⚪ Pending": ("#F1F5F9", "#475569")}
+BADGES = {
+    "✅ Approved": ("#DCFCE7", "#166534"), "🟡 In progress": ("#FEF3C7", "#92400E"),
+    "🟠 Action needed": ("#FFEDD5", "#9A3412"), "🔴 Alert": ("#FEE2E2", "#991B1B"),
+    "⚪ Pending": ("#F1F5F9", "#475569"),
+}
+
+_HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Referer": URL,
+    "Connection": "keep-alive",
+}
+_FORM_CACHE_LOCK = threading.Lock()
+_FORM_STATE = {"session": None, "action": None, "doc_name": None, "nat_name": None, "nat_map": {}, "base_payload": {}}
 
 
 # ---------- Connections ----------
@@ -208,7 +229,6 @@ def norm_header(v):
     return re.sub(r"[^A-Z]", "", text(v).replace("%", "PERCENT").upper())
 
 
-# (column, priority, pattern): lower priority wins, and order resolves overlaps
 HEADER_RULES = [
     ("Student Name", 0, r"(STUDENT|FULL|APPLICANT)S?(FULL)?NAME|^(NAME|NAMA|STUDENT)$|^NAMEASPER|^NAMEINPASS|^NAMAPELAJAR"),
     ("VISA EXP", 0, r"VISA.*(EXP|VALID)|EXP.*VISA"),
@@ -330,7 +350,6 @@ def list_tabs(link):
             return [w.title for w in book.worksheets()]
         except Exception:
             pass
-    # Fallback for public/view-only links
     m = re.search(r"/spreadsheets/d/(?!e/)([\w-]+)", link)
     if not m:
         return []
@@ -436,7 +455,142 @@ def db_mirror_students(sheet_id, df):
     sb.table("watchlists").update({"last_synced_at": now}).eq("id", sheet_id).execute()
 
 
-# ---------- EMGS check ----------
+# ---------- EMGS check (Turbo HTTP + Pooled Session + Selenium Fallback) ----------
+def _build_pooled_session() -> requests.Session:
+    """Create a lightweight reusable session with connection pooling & auto-retry."""
+    s = requests.Session()
+    s.headers.update(_HTTP_HEADERS)
+    retry = Retry(total=2, backoff_factor=0.3, status_forcelist=[429, 500, 502, 503, 504])
+    adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=retry)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+def _get_form_state(force_refresh: bool = False):
+    """Fetch EMGS search form ONCE and reuse cookies, CSRF tokens & nationality map."""
+    with _FORM_CACHE_LOCK:
+        if _FORM_STATE["session"] is not None and not force_refresh:
+            return _FORM_STATE
+
+        session = _build_pooled_session()
+        r1 = session.get(URL, timeout=15)
+        if r1.status_code != 200:
+            return None
+
+        soup = BeautifulSoup(r1.text, "html.parser")
+        form = soup.find("form")
+        if not form:
+            return None
+
+        nat_select = soup.find("select", {"id": "nationality"}) or soup.find("select", {"name": re.compile("nat", re.I)})
+        nat_map = {}
+        if nat_select:
+            for opt in nat_select.find_all("option"):
+                label = opt.get_text(strip=True)
+                if label:
+                    nat_map[label.casefold()] = opt.get("value") or label
+
+        base_payload = {}
+        for inp in form.find_all("input"):
+            name = inp.get("name")
+            if not name:
+                continue
+            itype = (inp.get("type") or "").lower()
+            if itype == "checkbox":
+                base_payload[name] = inp.get("value", "1")
+            elif itype == "hidden":
+                base_payload[name] = inp.get("value", "")
+
+        doc_input = soup.find("input", {"id": "travel_doc_no"}) or soup.find("input", {"name": re.compile("doc|passport", re.I)})
+        action = form.get("action") or URL
+        if action.startswith("/"):
+            action = "https://visa.educationmalaysia.gov.my" + action
+
+        _FORM_STATE.update({
+            "session": session,
+            "action": action,
+            "doc_name": doc_input.get("name") if doc_input else "travel_doc_no",
+            "nat_name": nat_select.get("name") if nat_select else "nationality",
+            "nat_map": nat_map,
+            "base_payload": base_payload,
+        })
+        return _FORM_STATE
+
+
+def _parse_emgs_html(html_text: str, passport: str):
+    """Fast HTML parser for EMGS result page."""
+    res_soup = BeautifulSoup(html_text, "html.parser")
+    page = res_soup.get_text("\n", strip=True)
+    low = page.lower()
+
+    if "%" not in page and "no record" not in low and "not found" not in low:
+        return None  # Signals CSRF expiry or JS-rendered page
+
+    percent = re.search(r"\d{1,3}\s*%", page)
+    if not percent:
+        return result("Not Found", "No record found", passport, ok=True)
+
+    def field(label):
+        m = re.search(label + r"\s*:\s*([^\n]+)", page, re.I)
+        return m.group(1).strip() if m else ""
+
+    history = []
+    for tr in res_soup.select("table tbody tr"):
+        cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+        if len(cols) >= 3 and any(cols):
+            history.append({"Date": cols[0], "Status": cols[1], "Remark": cols[2]})
+
+    dated = []
+    for row in history:
+        m = re.search(r"\d{2}/\d{2}/\d{4}", row["Date"])
+        if m:
+            try:
+                dated.append((datetime.strptime(m.group(), "%d/%m/%Y"), row))
+            except ValueError:
+                pass
+    latest = max(dated, key=lambda x: x[0]) if dated else None
+    status = field(r"Application\s*Status") or (latest[1]["Status"] if latest else "Check Manually")
+    return result(
+        percent.group().replace(" ", ""),
+        status,
+        field(r"Travel\s*Document\s*Number") or passport,
+        ok=True,
+        name=field(r"Full\s*Name"),
+        date=latest[0].strftime("%d/%m/%Y") if latest else "",
+        history=history,
+    )
+
+
+def _scrape_via_http(passport: str, nationality: str):
+    """Ultra-fast single-POST check using pooled session & cached CSRF token."""
+    for attempt in (1, 2):
+        try:
+            state = _get_form_state(force_refresh=(attempt == 2))
+            if not state or not state["session"]:
+                return None
+
+            nat_value = state["nat_map"].get(nationality.casefold())
+            if not nat_value:
+                return result("Error", f"Check Manually: invalid nationality '{nationality}'", passport)
+
+            payload = dict(state["base_payload"])
+            payload[state["doc_name"]] = passport
+            payload[state["nat_name"]] = nat_value
+
+            r2 = state["session"].post(state["action"], data=payload, timeout=18)
+            if r2.status_code != 200:
+                continue
+
+            parsed = _parse_emgs_html(r2.text, passport)
+            if parsed is not None:
+                return parsed
+        except Exception:
+            if attempt == 2:
+                return None
+    return None
+
+
 @st.cache_resource
 def browser_lock():
     return threading.Lock()
@@ -531,10 +685,12 @@ def scrape(driver, passport, nationality):
                   date=latest[0].strftime("%d/%m/%Y") if latest else "", history=history)
 
 
-def check_emgs(passport, nationality):
-    passport, nationality = pkey(passport), nation(nationality)
-    if not passport or not nationality:
-        return result("Missing Data", "Check Passport/Nationality", passport)
+@st.cache_data(ttl=10800, show_spinner=False)
+def _cached_success_check(passport: str, nationality: str):
+    """Cache valid results for 3 hours across all users to avoid duplicate EMGS hits."""
+    res = _scrape_via_http(passport, nationality)
+    if res is not None:
+        return res
     with browser_lock():
         for attempt in (1, 2):
             try:
@@ -544,6 +700,13 @@ def check_emgs(passport, nationality):
                 if attempt == 2:
                     return result("Error", f"Check Manually: {reason}", passport)
                 reset_driver()
+
+
+def check_emgs(passport, nationality):
+    passport, nationality = pkey(passport), nation(nationality)
+    if not passport or not nationality:
+        return result("Missing Data", "Check Passport/Nationality", passport)
+    return _cached_success_check(passport, nationality)
 
 
 def apply_result(df, key, res):
@@ -566,25 +729,39 @@ def needs_check(row):
     return (not pct) or ("pending" in color.lower()) or ("error" in pct) or ("missing" in pct)
 
 
-def run_checks(df, rows=None, live_slot=None):
+def run_checks(df, rows=None, live_slot=None, max_workers: int = 8):
+    """Turbo parallel bulk checker with low UI overhead and zero Chrome RAM spikes."""
     target_df = df if rows is None else df.loc[rows]
     keys = [k for k in dict.fromkeys(target_df["Passport No"]) if k]
     if not keys:
         st.info("No passport numbers to check in this selection.")
         return False
 
-    bar = st.progress(0.0, text=f"Starting check for {len(keys)} student(s)…")
-    display_cols = [c for c in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"] if c in df.columns]
+    bar = st.progress(0.0, text=f"Starting turbo parallel check for {len(keys)} student(s)...")
+    display_cols = [
+        c for c in ["Student Name", "Passport No", "Nationality", "EMGS %", "Status", "LAST UPDATE DATE", "Color"]
+        if c in df.columns
+    ]
+    key_to_nat = {k: df.loc[df["Passport No"] == k, "Nationality"].iloc[0] for k in keys}
 
-    for n, key in enumerate(keys, 1):
-        bar.progress((n - 1) / len(keys), text=f"Checking {key} ({n} of {len(keys)})…")
-        nat = df.loc[df["Passport No"] == key, "Nationality"].iloc[0]
-        res = check_emgs(key, nat)
-        apply_result(df, key, res)
-        if live_slot is not None:
-            live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
+    done = 0
+    ui_step = 10 if len(keys) >= 20 else 5
 
-    bar.progress(1.0, text=f"✅ Finished checking {len(keys)} student(s)!")
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(keys))) as executor:
+        futures = {executor.submit(check_emgs, k, key_to_nat[k]): k for k in keys}
+        for future in as_completed(futures):
+            key = futures[future]
+            done += 1
+            try:
+                res = future.result()
+            except Exception as e:
+                res = result("Error", f"Check Manually: {str(e)[:60]}", key)
+            apply_result(df, key, res)
+            bar.progress(done / len(keys), text=f"Checked {done} of {len(keys)} ({key})...")
+            if live_slot is not None and (done % ui_step == 0 or done == len(keys)):
+                live_slot.dataframe(df[display_cols], width="stretch", hide_index=True)
+
+    bar.progress(1.0, text=f"Finished checking {len(keys)} student(s)!")
     return True
 
 
