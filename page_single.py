@@ -21,12 +21,11 @@ def _parse_single_line(line: str):
             found_country = c
             break
 
-    # 2. Passport detection (alphanumeric token with at least 1 letter and 4+ digits, e.g. P01763127, A1234567)
+    # 2. Passport detection (alphanumeric token with at least 1 letter and 4+ digits)
     found_passport = None
     for token in re.split(r'[\s,;\t|]+', text):
         clean = re.sub(r'[^A-Za-z0-9]', '', token).upper()
         if 6 <= len(clean) <= 12 and any(ch.isalpha() for ch in clean) and sum(ch.isdigit() for ch in clean) >= 4:
-            # Skip date-like tokens (e.g. 2026)
             if not re.match(r'^\d{4}$', clean):
                 found_passport = clean
                 break
@@ -66,10 +65,10 @@ def page_single():
         if go_paste:
             parsed_passport, parsed_country = _parse_single_line(pasted)
             if not parsed_passport:
-                st.error("পাসপোর্ট নম্বর শনাক্ত করা যায়নি। দয়া করে সঠিক লাইন পেস্ট করুন।")
+                st.error("Could not detect a valid passport number. Please paste a valid line.")
                 S.single = None
             elif not parsed_country:
-                st.error(f"পাসপোর্ট পাওয়া গেছে (**{parsed_passport}**), কিন্তু দেশ শনাক্ত করা যায়নি। দয়া করে Manual input ট্যাব থেকে চেক করুন।")
+                st.error(f"Passport detected (**{parsed_passport}**), but country could not be identified. Please check using the Manual input tab.")
                 S.single = None
             else:
                 st.info(f"Detected: **{parsed_passport}** ({parsed_country})")
