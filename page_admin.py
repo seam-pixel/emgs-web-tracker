@@ -159,13 +159,61 @@ def page_admin():
         vm = psutil.virtual_memory()
         proc = psutil.Process()
         app_ram_mb = proc.memory_info().rss / (1024 * 1024)
-        total_ram_mb = vm.total / (1024 * 1024)
+        total_ram_gb = vm.total / (1024 ** 3)
+        used_ram_gb = vm.used / (1024 ** 3)
+        app_ram_pct = min(round((app_ram_mb / 1024.0) * 100, 1), 100.0)  # vs 1 GB app budget
         cpu_pct = psutil.cpu_percent(interval=0.2)
 
+        def donut_card(title, pct, center_text, sub_text):
+            color = "#16A34A" if pct < 60 else ("#F59E0B" if pct < 85 else "#DC2626")
+            return f"""
+            <div style="
+                background:#FFFFFF;border:1px solid #E2E8F0;border-top:4px solid #8B1515;
+                border-radius:14px;padding:18px 14px;text-align:center;
+                box-shadow:0 2px 8px rgba(15,23,42,0.05);
+            ">
+                <div style="font-size:0.88rem;font-weight:700;color:#334155;margin-bottom:12px;">
+                    {title}
+                </div>
+                <div style="
+                    width:128px;height:128px;border-radius:50%;margin:0 auto;
+                    background:conic-gradient({color} 0% {pct}%, #E2E8F0 {pct}% 100%);
+                    display:flex;align-items:center;justify-content:center;
+                ">
+                    <div style="
+                        width:94px;height:94px;border-radius:50%;background:#FFFFFF;
+                        display:flex;flex-direction:column;align-items:center;justify-content:center;
+                    ">
+                        <span style="font-size:1.15rem;font-weight:800;color:#0F172A;line-height:1.1;">
+                            {center_text}
+                        </span>
+                        <span style="font-size:0.72rem;color:#64748B;margin-top:2px;">
+                            {pct:.1f}%
+                        </span>
+                    </div>
+                </div>
+                <div style="font-size:0.78rem;color:#64748B;margin-top:10px;">
+                    {sub_text}
+                </div>
+            </div>
+            """
+
         c1, c2, c3 = st.columns(3)
-        c1.metric("🧠 App RAM Usage", f"{app_ram_mb:.1f} MB")
-        c2.metric("💾 System RAM Used", f"{vm.percent}%", f"{vm.used / (1024**3):.2f} / {total_ram_mb / 1024:.2f} GB")
-        c3.metric("⚡ CPU Usage", f"{cpu_pct}%")
+        with c1:
+            st.markdown(
+                donut_card("🧠 App RAM Usage", app_ram_pct, f"{app_ram_mb:.0f} MB", "of 1.0 GB limit"),
+                unsafe_allow_html=True,
+            )
+        with c2:
+            st.markdown(
+                donut_card("💾 System RAM Used", vm.percent, f"{vm.percent:.1f}%", f"{used_ram_gb:.1f} / {total_ram_gb:.1f} GB"),
+                unsafe_allow_html=True,
+            )
+        with c3:
+            st.markdown(
+                donut_card("⚡ CPU Usage", cpu_pct, f"{cpu_pct:.1f}%", "Server processor load"),
+                unsafe_allow_html=True,
+            )
 
         st.divider()
 
