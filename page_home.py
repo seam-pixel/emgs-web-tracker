@@ -1,188 +1,202 @@
-"""Page 0: INSO EMGS Tracker Official Home Page (with smooth CSS animations)."""
-import html
-
+"""Page 1: Quick Check (Smart auto-detect paste, auto-mapping file upload & selective check)."""
+import re
+import pandas as pd
 import streamlit as st
-from style import img_to_base64
+
+from core import (
+    COLS, COUNTRIES, NATIONS, clean, fail, nation,
+    needs_check, pkey, run_checks, show_kpis, show_results, upload_picker,
+)
+from page_sheets import _compute_changelog, _format_whatsapp_report, _get_urgent_df
 
 
-def page_home():
-    ugm_b64 = img_to_base64("ugm_logo.png")
-    inso_b64 = img_to_base64("inso_logo.png")
-    emgs_b64 = img_to_base64("emgs_logo.png")
+def smart_parse_paste(raw_text: str):
+    """Parse pasted lines from Google Sheets / Excel / plain text in any column order."""
+    country_lookup = {c.casefold(): c for c in COUNTRIES}
+    for k, v in NATIONS.items():
+        country_lookup[k.casefold()] = v
+    country_lookup.update({
+        "korea": "Korea, Republic of",
+        "south korea": "Korea, Republic of",
+        "bgd": "Bangladesh",
+        "ksa": "Saudi Arabia",
+        "saudi": "Saudi Arabia",
+        "iran": "Iran, Islamic Republic of",
+        "vietnam": "Viet Nam",
+        "russia": "Russian Federation",
+        "uae": "United Arab Emirates",
+        "ehthiopia": "Ethiopia",  # common typo tolerance
+    })
+    country_keys = sorted(country_lookup.keys(), key=len, reverse=True)
 
-    ugm_img = (
-        f'<img src="data:image/png;base64,{ugm_b64}" class="hero-logo" '
-        'style="height:85px;object-fit:contain;" />'
-        if ugm_b64 else ""
-    )
-    inso_img = (
-        f'<img src="data:image/png;base64,{inso_b64}" class="hero-logo-float" '
-        'style="height:125px;width:125px;border-radius:50%;object-fit:cover;'
-        'box-shadow:0 6px 18px rgba(139,21,21,0.22);border:3px solid #8B1515;" />'
-        if inso_b64 else ""
-    )
-    emgs_icon = (
-        f'<img src="data:image/png;base64,{emgs_b64}" '
-        'style="height:26px;width:26px;object-fit:contain;vertical-align:middle;" />'
-        if emgs_b64 else "🛂"
-    )
+    date_rx = re.compile(r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})\b")
+    passport_rx = re.compile(r"\b(?=[A-Z0-9]*\d)[A-Z0-9]{6,12}\b")
 
-    # Premium CSS Animations (no extra packages needed)
-    st.markdown(
-        """
-        <style>
-        @keyframes fadeSlideUp {
-            0% { opacity: 0; transform: translateY(22px); }
-            100% { opacity: 1; transform: translateY(0); }
-        }
-        @keyframes floatSlow {
-            0%, 100% { transform: translateY(0px); }
-            50% { transform: translateY(-7px); }
-        }
-        @keyframes pulseGlow {
-            0% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0.7); }
-            70% { box-shadow: 0 0 0 8px rgba(22, 163, 74, 0); }
-            100% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0); }
-        }
-        @keyframes shimmerBorder {
-            0% { background-position: 0% 50%; }
-            50% { background-position: 100% 50%; }
-            100% { background-position: 0% 50%; }
-        }
+    valid_rows = []
+    skipped = 0
 
-        .inso-hero-card {
-            position: relative;
-            background: #FFFFFF;
-            border: 1px solid #E2E8F0;
-            border-radius: 16px;
-            padding: 36px 30px 38px 30px;
-            text-align: center;
-            box-shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
-            margin-bottom: 28px;
-            overflow: hidden;
-            animation: fadeSlideUp 0.65s ease-out both;
-        }
-        .inso-hero-card::before {
-            content: "";
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 6px;
-            background: linear-gradient(90deg, #6B0F0F, #8B1515, #DC2626, #8B1515, #6B0F0F);
-            background-size: 250% 100%;
-            animation: shimmerBorder 5s ease infinite;
-        }
-        .hero-logo {
-            transition: transform 0.3s ease;
-        }
-        .hero-logo:hover {
-            transform: scale(1.06);
-        }
-        .hero-logo-float {
-            animation: floatSlow 3.6s ease-in-out infinite;
-        }
-        .live-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            background: #F0FDF4;
-            border: 1px solid #BBF7D0;
-            color: #166534;
-            padding: 5px 14px;
-            border-radius: 999px;
-            font-size: 0.8rem;
-            font-weight: 600;
-            margin-bottom: 18px;
-        }
-        .live-dot {
-            width: 8px;
-            height: 8px;
-            background: #16A34A;
-            border-radius: 50%;
-            animation: pulseGlow 2s infinite;
-        }
-        /* Smooth animation & hover lift for Quick Action cards */
-        div[data-testid="stHorizontalBlock"] div[data-testid="stVerticalBlockBorderWrapper"] {
-            animation: fadeSlideUp 0.8s ease-out both;
-            transition: transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
-            border-radius: 12px;
-        }
-        div[data-testid="stHorizontalBlock"] div[data-testid="stVerticalBlockBorderWrapper"]:hover {
-            transform: translateY(-5px);
-            box-shadow: 0 12px 24px rgba(139, 21, 21, 0.12);
-            border-color: #8B1515;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    for line in raw_text.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        clean_line = re.sub(r"[\t,]+", "  ", raw)
 
-    # Animated Hero / Header Card
-    user_name = (st.session_state.get("user") or {}).get("name", "")
-    welcome_line = f"Welcome back, <strong>{html.escape(str(user_name))}</strong> · " if user_name else ""
+        # 1. Extract Visa Expiry Date (optional)
+        visa_exp = ""
+        dm = date_rx.search(clean_line)
+        if dm:
+            visa_exp = dm.group(1).strip()
+            clean_line = clean_line[:dm.start()] + " " + clean_line[dm.end():]
+        clean_line = re.sub(r"\(\d+\)", " ", clean_line)
 
-    st.html(
-        f"""
-        <div class="inso-hero-card">
-            <div class="live-pill">
-                <span class="live-dot"></span>
-                <span>Live EMGS Tracking Ready</span>
-            </div>
-            <div style="display:flex;justify-content:center;align-items:center;gap:36px;flex-wrap:wrap;margin-bottom:22px;">
-                {ugm_img}
-                {inso_img}
-            </div>
-            <h1 style="
-                font-size:2.4rem !important;
-                font-weight:800;
-                color:#8B1515;
-                margin:0 0 8px 0;
-                letter-spacing:-0.02em;
-            ">INSO EMGS TRACKER</h1>
-            <p style="
-                font-size:1.1rem;
-                color:#475569;
-                margin:0;
-                font-weight:500;
-            ">International Student Office · Universiti Geomatika Malaysia</p>
-            <p style="
-                font-size:0.9rem;
-                color:#64748B;
-                margin-top:8px;
-            ">{welcome_line}Fast, automated visa application tracking &amp; two-way Google Sheets sync for our office team.</p>
-        </div>
-        """
-    )
+        # 2. Extract Nationality
+        found_nat = ""
+        low = clean_line.casefold()
+        hits = [m for ck in country_keys for m in re.finditer(rf"(?<!\w){re.escape(ck)}(?!\w)", low)]
+        if hits:  # the last country on the line wins; ties go to the longer name
+            hit = max(hits, key=lambda m: (m.end(), m.end() - m.start()))
+            found_nat = country_lookup[hit.group()]
+            clean_line = clean_line[:hit.start()] + " " + clean_line[hit.end():]
 
-    # Quick Action Navigation Cards
-    st.subheader("Quick Actions")
-    c1, c2, c3 = st.columns(3)
+        # 3. Passport: prefer a token containing a letter over a numeric student ID
+        found_pass, name_part = "", ""
+        cands = list(passport_rx.finditer(clean_line.upper()))
+        if cands:
+            pm = next((m for m in cands if not m.group().isdigit()), cands[0])
+            found_pass = pkey(pm.group())
 
-    with c1:
-        with st.container(border=True):
-            st.markdown("### ⚡ Quick Check")
-            st.caption("Upload an Excel/CSV or paste a list for a fast temporary EMGS check.")
-            if st.button("Open Quick Check →", key="home_quick", width="stretch"):
-                st.session_state.page_id = "quick"
-                st.rerun()
+            def words(part):
+                return " ".join(w for w in part.split(" ") if w and not any(c.isdigit() for c in w)).strip(" -|")
 
-    with c2:
-        with st.container(border=True):
-            st.markdown("### 📊 My Google Sheets")
-            st.caption("Manage live student sheets, auto-check pending rows & push back to Google Sheets.")
-            if st.button("Open Google Sheets →", key="home_sheets", type="primary", width="stretch"):
-                st.session_state.page_id = "sheets"
-                st.rerun()
+            name_part = words(clean_line[:pm.start()]) or words(clean_line[pm.end():])
 
-    with c3:
-        with st.container(border=True):
-            st.markdown(
-                f'<h3 style="display:flex;align-items:center;gap:8px;margin:0 0 0.5rem 0;font-size:1.05rem;">'
-                f'{emgs_icon} <span>Single Passport</span></h3>',
-                unsafe_allow_html=True,
+        if found_pass and found_nat:
+            valid_rows.append({
+                "Student Name": re.sub(r"\s+", " ", name_part).title(),
+                "Passport No": found_pass,
+                "Nationality": nation(found_nat),
+                "VISA EXP": visa_exp,
+            })
+        else:
+            skipped += 1
+
+    return valid_rows, skipped
+
+
+def add_quick(new):
+    S = st.session_state
+    before = len(S.quick)
+    both = clean(pd.concat([S.quick, clean(new)], ignore_index=True))
+    S.quick = both[(both["Passport No"] == "") | ~both["Passport No"].duplicated()].reset_index(drop=True)
+    added = len(S.quick) - before
+    st.toast(f"Added {added} students. Skipped {len(clean(new)) - added} duplicates.")
+
+
+def page_quick():
+    S = st.session_state
+    st.title("Quick check")
+    st.caption("Smart auto-detect: upload any Excel/CSV or paste columns in any order.")
+    st.subheader("1. Add students")
+    up, paste = st.tabs(["Upload file", "Paste list"])
+
+    with up:
+        file = st.file_uploader("Excel or CSV file", type=["xlsx", "csv"])
+        if file:
+            try:
+                mapped = upload_picker(file, "quick_up")
+                if mapped is not None:
+                    add_quick(mapped)
+            except Exception as e:
+                fail("Could not read this file.", e)
+
+    with paste:
+        with st.form("paste", clear_on_submit=False):
+            raw = st.text_area(
+                "One student per line (any column order works automatically)",
+                placeholder="ADEN MOHAMED ABDALAH\tP01763127\t30 Dec 2026 (5)\tSOMALIA",
+                height=140,
             )
-            st.caption("Check one student's live EMGS percentage, donut chart & full application history.")
-            if st.button("Check Single Passport →", key="home_single", width="stretch"):
-                st.session_state.page_id = "single"
+            if st.form_submit_button("Add pasted students", type="primary"):
+                valid_rows, skipped = smart_parse_paste(raw)
+                if valid_rows:
+                    add_quick(pd.DataFrame(valid_rows))
+                    if skipped:
+                        st.warning(f"Added {len(valid_rows)} student(s). Skipped {skipped} incomplete line(s).")
+                else:
+                    st.error(
+                        f"Skipped incomplete lines: {skipped}. "
+                        "Make sure each line includes a Passport No and a valid Nationality."
+                    )
+
+    if S.quick.empty:
+        st.info("Upload a file or paste a list to begin.")
+        return
+
+    # ---------- 2. Smart Selective Run Check ----------
+    st.subheader("2. Run check")
+    total_rows = len(S.quick)
+    selected_idx = list(S.quick.index)
+
+    with st.container(border=True):
+        mode = st.radio(
+            "Select who to check:",
+            ["Pending only", "All students", "First N", "Last N", "Range (From – To)", "Specific students"],
+            horizontal=True,
+            key="quick_check_mode",
+        )
+
+        if mode == "Pending only":
+            selected_idx = [i for i, r in S.quick.iterrows() if needs_check(r)]
+
+        elif mode == "First N":
+            n = st.number_input("How many from the top?", min_value=1, max_value=total_rows, value=min(5, total_rows), key=f"qf_{total_rows}")
+            selected_idx = list(S.quick.index[:int(n)])
+
+        elif mode == "Last N":
+            n = st.number_input("How many from the bottom?", min_value=1, max_value=total_rows, value=min(10, total_rows), key=f"ql_{total_rows}")
+            selected_idx = list(S.quick.index[-int(n):])
+
+        elif mode == "Range (From – To)":
+            r1, r2 = st.columns(2)
+            start = r1.number_input("From row #", min_value=1, max_value=total_rows, value=1, key=f"qs_{total_rows}")
+            end = r2.number_input("To row #", min_value=int(start), max_value=total_rows, value=min(int(start) + 3, total_rows), key=f"qe_{total_rows}_{start}")
+            selected_idx = list(S.quick.index[int(start) - 1 : int(end)])
+
+        elif mode == "Specific students":
+            options = {
+                i: f"#{i + 1} · {S.quick.loc[i, 'Student Name']} ({S.quick.loc[i, 'Passport No']})"
+                for i in S.quick.index
+            }
+            selected_idx = st.multiselect(
+                "Search & pick exact student(s) by name or passport:",
+                options=list(options.keys()),
+                format_func=lambda i: options[i],
+                placeholder="Type a name or passport number…",
+                key=f"qp_{total_rows}",
+            )
+
+        btn_label = f"Check Selected ({len(selected_idx)} student{'s' if len(selected_idx) != 1 else ''})"
+        a, b = st.columns([4, 1])
+        if b.button("Clear list", width="stretch"):
+            S.quick = clean(pd.DataFrame(columns=COLS))
+            S.pop("quick_log", None)
+            st.rerun()
+        if a.button(btn_label, type="primary", width="stretch", disabled=len(selected_idx) == 0):
+            before = S.quick.copy()
+            live = st.empty()
+            if run_checks(S.quick, selected_idx, live_slot=live):
+                S.quick_log = _compute_changelog(before, S.quick)
                 st.rerun()
+
+    st.subheader("3. Review and export")
+    if S.get("quick_log"):
+        st.success(f"📋 **What changed:** {S.quick_log}")
+    show_kpis(S.quick)
+    urgent = _get_urgent_df(S.quick)
+    if st.toggle(f"🚨 Urgent follow-up ({len(urgent)})", key="quick_urgent"):
+        if urgent.empty:
+            st.success("No urgent students.")
+        else:
+            st.code(_format_whatsapp_report("Quick Check", urgent), language=None)
+            show_results(urgent, "quick_urgent_table")
+    show_results(S.quick, "quick")
